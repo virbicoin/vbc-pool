@@ -259,19 +259,17 @@ func (u *BlockUnlocker) unlockPendingBlocks() {
 		return
 	}
 
+	// Reads before any write: a failure here (node or Redis briefly unreachable, e.g. a restart)
+	// leaves nothing half-done, so log it and try again in the next round instead of halting.
 	currentHeight, err := u.rpc.GetPendingBlockNumber()
 	if err != nil {
-		u.halt = true
-		u.lastFail = err
-		log.Printf("Unable to get current blockchain height from node: %v", err)
+		log.Printf("Unable to get current blockchain height from node, retrying next round: %v", err)
 		return
 	}
 
 	candidates, err := u.backend.GetCandidates(currentHeight - u.config.ImmatureDepth)
 	if err != nil {
-		u.halt = true
-		u.lastFail = err
-		log.Printf("Failed to get block candidates from backend: %v", err)
+		log.Printf("Failed to get block candidates from backend, retrying next round: %v", err)
 		return
 	}
 
@@ -282,8 +280,7 @@ func (u *BlockUnlocker) unlockPendingBlocks() {
 
 	result, err := u.unlockCandidates(candidates)
 	if err != nil {
-		u.halt = true
-		u.lastFail = err
+		// Node read errors are retried next round; bad block data has already halted in handleBlock / handleUncle.
 		log.Printf("Failed to unlock blocks: %v", err)
 		return
 	}
@@ -350,19 +347,17 @@ func (u *BlockUnlocker) unlockAndCreditMiners() {
 		return
 	}
 
+	// Reads before any write: a failure here (node or Redis briefly unreachable, e.g. a restart)
+	// leaves nothing half-done, so log it and try again in the next round instead of halting.
 	currentHeight, err := u.rpc.GetPendingBlockNumber()
 	if err != nil {
-		u.halt = true
-		u.lastFail = err
-		log.Printf("Unable to get current blockchain height from node: %v", err)
+		log.Printf("Unable to get current blockchain height from node, retrying next round: %v", err)
 		return
 	}
 
 	immature, err := u.backend.GetImmatureBlocks(currentHeight - u.config.Depth)
 	if err != nil {
-		u.halt = true
-		u.lastFail = err
-		log.Printf("Failed to get block candidates from backend: %v", err)
+		log.Printf("Failed to get immature blocks from backend, retrying next round: %v", err)
 		return
 	}
 
@@ -373,8 +368,7 @@ func (u *BlockUnlocker) unlockAndCreditMiners() {
 
 	result, err := u.unlockCandidates(immature)
 	if err != nil {
-		u.halt = true
-		u.lastFail = err
+		// Node read errors are retried next round; bad block data has already halted in handleBlock / handleUncle.
 		log.Printf("Failed to unlock blocks: %v", err)
 		return
 	}

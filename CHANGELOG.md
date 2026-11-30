@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### Unlocker Stops After a Brief Outage - November 30, 2026
+
+- **The block unlocker no longer halts when the node or Redis is briefly unreachable**: any error, including the reads at the start of a round, set the unlocker's `halt` flag, and it then only logged "Unlocking suspended" every round until the process was restarted
+  - On November 28, 2026 the pool's Redis host was rebooted; the unlocker's next read got `broken pipe` and no block was unlocked or credited for two and a half days, until the unlocker was restarted on November 30
+  - Errors while reading the chain height, the candidate or immature block lists, or blocks and uncles from the node are now logged and retried in the next round. Nothing is written before those reads, so a retry cannot apply anything twice
+  - Bad block data (`handleBlock` / `handleUncle`) and failed writes still halt the unlocker, as before
+
 #### Share Verification Cost - November 24, 2026
 
 - **Ethash cache built once per epoch**: `verifyBlock` regenerated the ethash verification cache (about 30 MB) for every submitted share, and twice for a share that was also checked against the block target, which cost about one second of CPU each time
