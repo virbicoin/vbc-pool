@@ -47,19 +47,30 @@ func (b Block) NumberU64() uint64        { return b.number }
 func (s *ProxyServer) fetchBlockTemplate() {
 	rpc := s.rpc()
 	t := s.currentBlockTemplate()
-	pendingReply, height, diff, err := s.fetchPendingBlock()
-	if err != nil {
-		log.Printf("Error while refreshing pending block on %s: %s", rpc.Name, err)
-		return
-	}
 	reply, err := rpc.GetWork()
 	if err != nil {
 		log.Printf("Error while refreshing block template on %s: %s", rpc.Name, err)
 		return
 	}
-	// No need to update, we have fresh job
+	if len(reply) < 3 {
+		log.Printf("Error while refreshing block template on %s: eth_getWork answered %d items", rpc.Name, len(reply))
+		return
+	}
+	// No need to update, we have fresh job. The pending block is read for new work only: asked
+	// on every refresh, it made the node build a block that often, and Ovbc logs a deprecation
+	// warning for each such request (three proxies kept a pool host's journal under a day)
 	if t != nil && t.Header == reply[0] {
 		return
+	}
+	pendingReply, height, diff, err := s.fetchPendingBlock()
+	if err != nil {
+		log.Printf("Error while refreshing pending block on %s: %s", rpc.Name, err)
+		return
+	}
+	// The block number in the work belongs to this header; the pending block came from a second
+	// request, after which a new block may have arrived
+	if number, ok := workHeight(reply); ok {
+		height = number
 	}
 
 	pendingReply.Difficulty = util.ToHex(s.config.Proxy.Difficulty)
@@ -92,6 +103,15 @@ func (s *ProxyServer) fetchBlockTemplate() {
 	if s.config.Proxy.Stratum.Enabled {
 		go s.broadcastNewJobs()
 	}
+}
+
+// workHeight is the block number eth_getWork gives as its fourth item (Gvbc and Ovbc both do).
+func workHeight(work []string) (uint64, bool) {
+	if len(work) < 4 {
+		return 0, false
+	}
+	number, err := strconv.ParseUint(strings.TrimPrefix(work[3], "0x"), 16, 64)
+	return number, err == nil
 }
 
 func (s *ProxyServer) fetchPendingBlock() (*rpc.GetBlockReplyPart, uint64, int64, error) {

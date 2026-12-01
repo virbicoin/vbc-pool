@@ -1,0 +1,143 @@
+package proxy
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/virbicoin/vbc-pool/rpc"
+)
+
+// fakeNode answers eth_getWork with the work it holds, and the pending block of height 0x10.
+type fakeNode struct {
+	sync.Mutex
+	work  []string
+	calls map[string]int
+}
+
+func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Method string        `json:"method"`
+		Params []interface{} `json:"params"`
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	n.Lock()
+	defer n.Unlock()
+	key := req.Method
+	if req.Method == "eth_getBlockByNumber" && len(req.Params) > 0 {
+		key = fmt.Sprintf("%s(%v)", req.Method, req.Params[0])
+	}
+	n.calls[key]++
+	var result interface{}
+	switch req.Method {
+	case "eth_getWork":
+		result = n.work
+	case "eth_getBlockByNumber":
+		result = map[string]interface{}{"number": "0x10", "difficulty": "0x3e8", "transactions": []string{}, "uncles": []string{}}
+	case "eth_blockNumber":
+		result = "0xf"
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"jsonrpc": "2.0", "id": 0, "result": result})
+}
+
+func (n *fakeNode) count(key string) int {
+	n.Lock()
+	defer n.Unlock()
+	return n.calls[key]
+}
+
+func (n *fakeNode) setWork(work ...string) {
+	n.Lock()
+	defer n.Unlock()
+	n.work = work
+}
+
+func testProxy(t *testing.T, node *fakeNode) *ProxyServer {
+	server := httptest.NewServer(node)
+	t.Cleanup(server.Close)
+	return &ProxyServer{
+		config:    &Config{Proxy: Proxy{Difficulty: 2000000000}},
+		upstreams: []*rpc.RPCClient{rpc.NewRPCClient("node", server.URL, "2s")},
+	}
+}
+
+const target = "0x0000000000000000000000000000000000000000000000000000000000ffffff"
+
+// seal hashes as the node gives them (the proxy logs their first ten characters)
+var (
+	headerA = "0x" + strings.Repeat("a", 64)
+	headerB = "0x" + strings.Repeat("b", 64)
+	seed    = "0x" + strings.Repeat("5", 64)
+)
+
+func TestFetchBlockTemplateReadsThePendingBlockForNewWorkOnly(t *testing.T) {
+	node := &fakeNode{calls: map[string]int{}}
+	node.setWork(headerA, seed, target, "0x11")
+	s := testProxy(t, node)
+
+	for i := 0; i < 5; i++ {
+		s.fetchBlockTemplate()
+	}
+	if got := node.count("eth_getWork"); got != 5 {
+		t.Fatalf("eth_getWork asked %d times, want 5", got)
+	}
+	if got := node.count("eth_getBlockByNumber(pending)"); got != 1 {
+		t.Fatalf("the pending block was asked %d times for one piece of work, want 1", got)
+	}
+	tpl := s.currentBlockTemplate()
+	if tpl == nil || tpl.Header != headerA {
+		t.Fatalf("template %+v, want the header of the work", tpl)
+	}
+	// the height of the work, not of the pending block read after it (0x10)
+	if tpl.Height != 0x11 {
+		t.Fatalf("height %d, want 17 from the work", tpl.Height)
+	}
+	if tpl.Difficulty.Int64() != 1000 {
+		t.Fatalf("difficulty %v, want the pending block's 1000", tpl.Difficulty)
+	}
+
+	// new work: the pending block is read once more
+	node.setWork(headerB, seed, target, "0x12")
+	s.fetchBlockTemplate()
+	s.fetchBlockTemplate()
+	if got := node.count("eth_getBlockByNumber(pending)"); got != 2 {
+		t.Fatalf("the pending block was asked %d times for two pieces of work, want 2", got)
+	}
+	tpl = s.currentBlockTemplate()
+	if tpl.Header != headerB || tpl.Height != 0x12 {
+		t.Fatalf("template %s at %d, want header B at 18", tpl.Header, tpl.Height)
+	}
+	// the previous header is kept in the backlog for shares that are still on their way
+	if pair, ok := tpl.headers[headerA]; !ok || pair.height != 0x11 {
+		t.Fatalf("backlog %+v, want header A at 17", tpl.headers)
+	}
+}
+
+func TestFetchBlockTemplateWithoutTheNumberInTheWork(t *testing.T) {
+	node := &fakeNode{calls: map[string]int{}}
+	node.setWork(headerA, seed, target)
+	s := testProxy(t, node)
+	s.fetchBlockTemplate()
+	if tpl := s.currentBlockTemplate(); tpl == nil || tpl.Height != 0x10 {
+		t.Fatalf("template %+v, want the height of the pending block", tpl)
+	}
+}
+
+func TestFetchBlockTemplateKeepsTheTemplateWhenTheWorkIsMalformed(t *testing.T) {
+	node := &fakeNode{calls: map[string]int{}}
+	node.setWork(headerA, seed, target, "0x11")
+	s := testProxy(t, node)
+	s.fetchBlockTemplate()
+	node.setWork(headerB)
+	s.fetchBlockTemplate()
+	if tpl := s.currentBlockTemplate(); tpl.Header != headerA {
+		t.Fatalf("header %s, want the previous work kept", tpl.Header)
+	}
+	if got := node.count("eth_getBlockByNumber(pending)"); got != 1 {
+		t.Fatalf("the pending block was asked %d times, want 1", got)
+	}
+}

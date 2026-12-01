@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### The Pending Block Is Read for New Work Only - December 1, 2026
+
+- **Problem**: every `blockRefreshInterval` (120 ms) each proxy asked the node for the pending block (`eth_getBlockByNumber("pending")`) before it asked for work, and threw the block away whenever the work had not changed. Open-virbicoin logs the warning "`Pending` is deprecated and may be removed in future versions." for each such request: three proxies on one host wrote about 24 lines a second, and a 500 MB journal kept less than a day.
+- **Fix**: the proxy asks `eth_getWork` first and reads the pending block only when the work changed. The height of a job comes from the block number in the work (its fourth item, given by both Gvbc and Ovbc), which belongs to that header; the pending block came from a second request, after which a new block may have arrived. Without that item the pending block's height is used as before.
+- `proxy/blocks_test.go` runs the template refresh against a fake node.
+
 #### Unlocker Stops After a Brief Outage - November 30, 2026
 
 - **The block unlocker no longer halts when the node or Redis is briefly unreachable**: any error, including the reads at the start of a round, set the unlocker's `halt` flag, and it then only logged "Unlocking suspended" every round until the process was restarted
