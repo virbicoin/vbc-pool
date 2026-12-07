@@ -443,6 +443,7 @@ We aim to respond within 48 hours and will coordinate disclosure timing with you
 
 | Date | Scope | Result |
 |------|-------|--------|
+| December 7, 2026 | Payouts and HTTP servers (findings 11 and 13) | Payee address check, bounded wait for payout receipts, HTTP server timeouts |
 | January 11, 2026 | Faucet Security Audit | Security hardening implemented |
 | January 10, 2026 | Security Fixes Implementation | Critical/High issues fixed |
 | January 10, 2026 | Comprehensive Security Audit | 42 findings identified |
@@ -476,6 +477,42 @@ func (s *PolicyServer) doBan(ip string) {
     // Use exec.Command with separate arguments instead of shell string
     cmd := exec.Command("sudo", "ipset", "add", set, ip, "timeout", fmt.Sprintf("%d", timeout), "-!")
     // ...
+}
+```
+
+#### Payee Address Check
+
+The payouts module reads its payees back from Redis. Before anything is locked, debited or sent, it checks each login again:
+
+```go
+// payouts/payer.go
+func validatePayee(login string) error {
+    if util.IsZeroHash(login) {
+        return errors.New("it is the zero address")
+    }
+    if !util.IsValidHexAddress(login) {
+        return errors.New("it is not a 20-byte hex address")
+    }
+    return nil
+}
+```
+
+A payee that fails the check is skipped and logged. Its balance stays in Redis and the other payees are still paid.
+
+#### Bounded Wait for Payout Receipts
+
+A payout waits for its transaction to be mined for at most `payouts.receiptTimeout` (30 minutes if left out). Without the limit, one transaction the network had dropped kept the module waiting until it was restarted and no miner was paid in the meantime. See "Transaction Didn't Confirm" in [PAYOUTS.md](PAYOUTS.md).
+
+#### HTTP Server Timeouts
+
+The HTTP mining endpoint (`proxy/proxy.go`) and the API (`api/server.go`) close connections that stall:
+
+```go
+&http.Server{
+    ReadHeaderTimeout: 10 * time.Second,  // the request headers
+    ReadTimeout:       30 * time.Second,  // the whole request
+    WriteTimeout:      60 * time.Second,  // the handler and the reply
+    IdleTimeout:       120 * time.Second, // a kept-alive connection without a request
 }
 ```
 
@@ -562,10 +599,10 @@ A comprehensive security audit was conducted covering both backend (Go) and fron
 |----------|-------|-------|
 | 🔴 Critical | 2 | 1 ✅ |
 | 🟠 High | 6 | 2 ✅ |
-| 🟡 Medium | 13 | 4 ✅ |
+| 🟡 Medium | 13 | 6 ✅ |
 | 🟢 Low | 11 | 1 ✅ |
 | ℹ️ Info | 10 | - |
-| **Total** | **42** | **8** |
+| **Total** | **42** | **10** |
 
 ---
 
@@ -704,19 +741,17 @@ function getAllowedOrigin(requestOrigin: string | null): string {
 
 **Recommendation**: Enable by default or add startup warning.
 
-#### 11. Missing HTTP Server Timeouts (Backend) ⚠️
+#### 11. Missing HTTP Server Timeouts (Backend) ✅ FIXED
 
-**File**: `proxy/proxy.go`  
-**Description**: No `ReadTimeout`, `WriteTimeout`, `IdleTimeout` configured. Vulnerable to Slowloris attacks.
+**Files**: `proxy/proxy.go`, `api/server.go`  
+**Status**: ✅ **Fixed on December 7, 2026**
 
-**Recommendation**:
-```go
-srv := &http.Server{
-    ReadTimeout:  10 * time.Second,
-    WriteTimeout: 10 * time.Second,
-    IdleTimeout:  30 * time.Second,
-}
-```
+**Description**: No `ReadTimeout`, `WriteTimeout`, `IdleTimeout` configured. Vulnerable to Slowloris attacks. The API used `http.ListenAndServe`, which has no timeouts either.
+
+**Fix Applied**:
+- Both HTTP servers set `ReadHeaderTimeout` (10s), `ReadTimeout` (30s), `WriteTimeout` (60s) and `IdleTimeout` (120s)
+- The write and idle limits are longer than the 10s and 30s first recommended: a share that solves a block is answered after up to four node requests (10s each by default), and an idle limit shorter than a reverse proxy's keep-alive (60s to 75s in nginx) lets the proxy reuse a connection this side has just closed
+- The Stratum port is not an HTTP server and keeps its own `stratum.timeout`
 
 #### 12. RPC Error Message Information Disclosure (Backend) ⚠️
 
@@ -725,12 +760,17 @@ srv := &http.Server{
 
 **Recommendation**: Sanitize error messages before returning to clients.
 
-#### 13. Insufficient Payout Address Validation (Backend) ⚠️
+#### 13. Insufficient Payout Address Validation (Backend) ✅ FIXED
 
 **File**: `payouts/payer.go`  
+**Status**: ✅ **Fixed on December 7, 2026**
+
 **Description**: Addresses from Redis not re-validated before payment.
 
-**Recommendation**: Add checksum validation before sending transactions.
+**Fix Applied**:
+- Each payee's login is checked again before anything is locked, debited or sent: `0x` and 40 hex digits, and not the zero address
+- A payee that fails the check is skipped and logged; its balance stays in Redis and the other payees are still paid
+- The checksum validation first recommended does not apply: logins are stored in lower case, which carries no checksum
 
 #### 14. No Content Security Policy (Frontend) ✅ FIXED
 
@@ -930,7 +970,7 @@ async headers() {
 ### Recommended (Medium)
 
 10. Enable rate limiting by default
-11. Add HTTP server timeouts
+11. ~~Add HTTP server timeouts~~ ✅
 12. Implement Redis-based rate limiting for production
 
 ### Long-term (Low/Info)
@@ -941,4 +981,4 @@ async headers() {
 
 ---
 
-*Last Updated: January 10, 2026*
+*Last Updated: December 7, 2026*

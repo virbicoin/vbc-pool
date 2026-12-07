@@ -16,6 +16,10 @@ Module will fetch accounts and sequentially process payouts.
 
 For every account who reached minimal threshold:
 
+* Check that the account's login is an address (`0x` and 40 hex digits) and not the zero address
+
+An account that fails this check is skipped and named in the log (`Skipping payout of ... Shannon to "..."`). Nothing is sent, locked or deducted for it, its balance stays in Redis, and the other accounts are still paid.
+
 * Check if we have enough peers on a node
 * Check that account is unlocked
 
@@ -35,6 +39,9 @@ If transaction submission was successful, we have a TX hash:
 
 * Write this TX hash to a database
 * Unlock payouts
+* Wait until the transaction is mined, for at most `receiptTimeout` (`30m` if the option is left out)
+
+If the transaction is not mined in that time, the payout round ends there: see [Transaction Didn't Confirm](#transaction-didnt-confirm).
 
 And so on. Repeat for every account.
 
@@ -149,4 +156,15 @@ If pool actually paid but didn't log transaction, scroll up to `Store Payment in
 
 ## Transaction Didn't Confirm
 
-If you are sure, just repeat it manually, you should have all the logs.
+The module waits for each payout transaction to be mined before it sends the next one, for at most `receiptTimeout` (a duration such as `"30m"`, which is also the value used when the option is left out of the config). When a transaction is not mined in that time, the log says:
+
+```
+Payout tx 0xe670...7331 for 0xb85150eb365e7df0941f0cf08235f987ba91506a, 166798415 Shannon, was not confirmed within 30m0s. It is recorded as paid: check the tx in a block explorer and see "Transaction Didn't Confirm" in docs/PAYOUTS.md. No further payouts in this round
+```
+
+The payout round ends there, so that no further transaction is sent on top of one that may never be mined. The accounts that are left are paid in the next round (after `interval`). Payouts are **not** halted and nothing is locked or pending: the payment was already written to Redis with its TX hash, exactly as for a transaction that was mined, and there is nothing for `RESOLVE_PAYOUT=1` to resolve.
+
+Look that TX hash up in a block explorer:
+
+* It was mined in the meantime: nothing to do.
+* It is not there and the node does not know it any more (the network dropped it): the miner was debited but not paid. If you are sure, just repeat it manually (see `Manual Payment Submission`), you should have all the logs. The payment is already stored in Redis; do not credit the balance back as well.

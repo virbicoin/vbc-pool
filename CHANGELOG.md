@@ -26,6 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### Payouts: Payee Address Check and a Limit on the Wait for a Receipt - December 7, 2026
+
+- **A payout no longer waits for ever for a transaction that is not mined**: after sending a payment the module looked its receipt up every 5 seconds without a limit. A transaction the network had dropped is never mined, so the module stayed in that loop until the process was restarted and no other miner was paid in the meantime
+  - The wait ends after `payouts.receiptTimeout`, a new optional setting (a duration such as `"30m"`; 30 minutes if left out, so existing configs need no change)
+  - When it ends, the payout round ends too, so that no further transaction is sent on top of one that may never be mined, and the miners that are left are paid in the next round. Payouts are not halted and nothing stays locked: the payment was already written with its TX hash. The log names the transaction to check; see "Transaction Didn't Confirm" in `docs/PAYOUTS.md`
+- **A payee that is not an address is skipped**: the logins are read back from Redis and were passed to `eth_sendTransaction` as they were. Each one is now checked before anything is locked, debited or sent (`0x` and 40 hex digits, not the zero address); a login that fails is logged and left untouched, and the other miners are still paid
+- `payouts/payer_test.go` runs payout rounds against a fake node and Redis: payment, skipped payees, a transaction that is never mined, a transaction the node refuses (halt and `RESOLVE_PAYOUT`), a node that is not ready
+
+#### HTTP Server Timeouts - December 7, 2026
+
+- **The HTTP mining endpoint and the API close connections that stall**: neither server had a read, write or idle timeout (the API used `http.ListenAndServe`), so a client that sent its request a byte at a time, or never read the reply, held its connection open for as long as it liked (Slowloris)
+  - Both now set `ReadHeaderTimeout` 10s, `ReadTimeout` 30s, `WriteTimeout` 60s and `IdleTimeout` 120s. A miner's request is a few hundred bytes and answered at once, so mining is not affected; the idle limit is longer than a reverse proxy's keep-alive, so the proxy closes its connections first
+  - Stratum is unchanged (it has its own `stratum.timeout`)
+
 #### The Pending Block Is Read for New Work Only - December 1, 2026
 
 - **Problem**: every `blockRefreshInterval` (120 ms) each proxy asked the node for the pending block (`eth_getBlockByNumber("pending")`) before it asked for work, and threw the block away whenever the work had not changed. Open-virbicoin logs the warning "`Pending` is deprecated and may be removed in future versions." for each such request: three proxies on one host wrote about 24 lines a second, and a 500 MB journal kept less than a day.

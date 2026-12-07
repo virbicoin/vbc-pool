@@ -111,7 +111,30 @@ func (s *ApiServer) Start() {
 	}
 }
 
+// Limits on one API connection, so that a client that sends its request slowly or never reads
+// the reply cannot hold a connection open for ever (Slowloris). http.ListenAndServe has none.
+//   - httpReadHeaderTimeout, httpReadTimeout: the request headers, and the whole request (the
+//     only request with a body is the faucet's, at most 1 KB).
+//   - httpWriteTimeout: from the end of the headers to the end of the reply. The replies come
+//     from memory and Redis; the faucet asks its node first, within the faucet timeout (10s in
+//     the example config).
+//   - httpIdleTimeout: a kept-alive connection without a request. Longer than the idle time of
+//     common reverse proxies (60s to 75s in nginx), so that the proxy closes its connections first.
+const (
+	httpReadHeaderTimeout = 10 * time.Second
+	httpReadTimeout       = 30 * time.Second
+	httpWriteTimeout      = 60 * time.Second
+	httpIdleTimeout       = 120 * time.Second
+)
+
 func (s *ApiServer) listen() {
+	err := s.httpServer().ListenAndServe()
+	if err != nil {
+		log.Fatalf("Failed to start API: %v", err)
+	}
+}
+
+func (s *ApiServer) httpServer() *http.Server {
 	r := mux.NewRouter()
 	r.HandleFunc("/api/stats", s.StatsIndex)
 	r.HandleFunc("/api/miners", s.MinersIndex)
@@ -121,9 +144,13 @@ func (s *ApiServer) listen() {
 	r.HandleFunc("/api/faucet", s.FaucetStatus).Methods("GET")
 	r.HandleFunc("/api/faucet", s.FaucetRequest).Methods("POST", "OPTIONS")
 	r.NotFoundHandler = http.HandlerFunc(notFound)
-	err := http.ListenAndServe(s.config.Listen, r)
-	if err != nil {
-		log.Fatalf("Failed to start API: %v", err)
+	return &http.Server{
+		Addr:              s.config.Listen,
+		Handler:           r,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
 	}
 }
 

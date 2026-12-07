@@ -101,7 +101,8 @@
 		"gasPrice": "50000000000",
 		"autoGas": true,
 		"threshold": 500000000,
-		"bgsave": false
+		"bgsave": false,
+		"receiptTimeout": "30m"
 	},
 	"faucet": {
 		"enabled": false,

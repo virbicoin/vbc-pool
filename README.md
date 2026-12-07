@@ -181,6 +181,8 @@ We take security seriously. See [docs/SECURITY.md](docs/SECURITY.md) for compreh
 *   ✅ **CORS Strictification**: Origin whitelist implemented - *Fixed*
 *   ✅ **Security Headers**: CSP, X-Frame-Options, HSTS added - *Fixed*
 *   ✅ **Faucet Security**: IP spoofing protection, request size limits - *Fixed*
+*   ✅ **HTTP Server Timeouts**: the mining and API servers close stalled connections (Slowloris) - *Fixed*
+*   ✅ **Payout Address Validation**: payees are checked again before anything is sent - *Fixed*
 *   ⚠️ **No TLS by Default**: Deploy behind reverse proxy with TLS - *Documented*
 *   ✅ **Frontend npm audit**: 0 vulnerabilities found
 
@@ -417,7 +419,11 @@ otherwise you will get errors on start because of JSON comments.**
     // Send payment only if miner's balance is >= 0.5 Ether
     "threshold": 500000000,
     // Perform BGSAVE on Redis after successful payouts session
-    "bgsave": false
+    "bgsave": false,
+    /* Stop waiting for a payout tx to be mined after this amount of time and end the round.
+      Optional, 30m if left out. See "Transaction Didn't Confirm" in docs/PAYOUTS.md.
+    */
+    "receiptTimeout": "30m"
   }
 }
 ```
@@ -434,6 +440,8 @@ I recommend this deployment strategy:
 ### Notes
 
 * Unlocking and payouts are sequential, 1st tx go, 2nd waiting for 1st to confirm and so on. You can disable that in code. Carefully read `docs/PAYOUTS.md`.
+* A payout tx that is not mined within `receiptTimeout` (30 minutes by default) ends the payout round instead of blocking it for ever; the payees that are left are paid in the next round. The payment stays recorded as paid, so check that tx by hand.
+* A payee whose login is not a valid address (or is the zero address) is skipped and logged; nothing is sent, locked or debited for it.
 * The unlocker retries in its next round when it cannot read the chain height, its block lists or blocks from the node (for example while Redis or the node restarts). It still **halts on bad block data or a failed write**, and **payouts halt on backend or node RPC errors during a payment**. In that case check everything and restart.
 * You must restart module if you see errors with the word *suspended*.
 * Don't run payouts and unlocker modules as part of mining node. Create separate configs for both, launch independently and make sure you have a single instance of each module running.

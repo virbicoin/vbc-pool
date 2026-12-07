@@ -1,6 +1,7 @@
 package payouts
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -17,6 +18,10 @@ import (
 
 const txCheckInterval = 5 * time.Second
 
+// How long a payout waits for its tx to be mined when the config has no receiptTimeout.
+// A tx is normally mined within a block or two, so this only ends a wait that would not end by itself.
+const defaultReceiptTimeout = 30 * time.Minute
+
 type PayoutsConfig struct {
 	Enabled      bool   `json:"enabled"`
 	RequirePeers int64  `json:"requirePeers"`
@@ -30,6 +35,8 @@ type PayoutsConfig struct {
 	// In Shannon
 	Threshold int64 `json:"threshold"`
 	BgSave    bool  `json:"bgsave"`
+	// How long to wait for a payout tx to be mined, e.g. "30m". Optional: defaultReceiptTimeout when left out.
+	ReceiptTimeout string `json:"receiptTimeout"`
 }
 
 func (self PayoutsConfig) GasHex() string {
@@ -42,17 +49,38 @@ func (self PayoutsConfig) GasPriceHex() string {
 	return hexutil.EncodeBig(x)
 }
 
+// receiptTimeout is the configured wait for a payout tx to be mined. A config written before the
+// option existed has no value, and a wait of zero or less would give up on every payout, so both
+// get the default.
+func (self PayoutsConfig) receiptTimeout() time.Duration {
+	if len(self.ReceiptTimeout) == 0 {
+		return defaultReceiptTimeout
+	}
+	timeout := util.MustParseDuration(self.ReceiptTimeout)
+	if timeout <= 0 {
+		log.Printf("Ignoring payouts receiptTimeout %q, using %v", self.ReceiptTimeout, defaultReceiptTimeout)
+		return defaultReceiptTimeout
+	}
+	return timeout
+}
+
 type PayoutsProcessor struct {
 	config   *PayoutsConfig
 	backend  *storage.RedisClient
 	rpc      *rpc.RPCClient
 	halt     bool
 	lastFail error
+
+	// How often, and for how long, a payout tx is looked up until it is mined
+	receiptCheckInterval time.Duration
+	receiptTimeout       time.Duration
 }
 
 func NewPayoutsProcessor(cfg *PayoutsConfig, backend *storage.RedisClient) *PayoutsProcessor {
 	u := &PayoutsProcessor{config: cfg, backend: backend}
 	u.rpc = rpc.NewRPCClient("PayoutsProcessor", cfg.Daemon, cfg.Timeout)
+	u.receiptCheckInterval = txCheckInterval
+	u.receiptTimeout = cfg.receiptTimeout()
 	return u
 }
 
@@ -69,6 +97,7 @@ func (u *PayoutsProcessor) Start() {
 	intv := util.MustParseDuration(u.config.Interval)
 	timer := time.NewTimer(intv)
 	log.Printf("Set payouts interval to %v", intv)
+	log.Printf("Set payout tx confirmation timeout to %v", u.receiptTimeout)
 
 	payments := u.backend.GetPendingPayments()
 	if len(payments) > 0 {
@@ -131,6 +160,14 @@ func (u *PayoutsProcessor) process() {
 			continue
 		}
 		mustPay++
+
+		// The login is a key read back from the backend. Check it before anything is locked or
+		// debited, so that a payee that cannot be paid leaves nothing to resolve and the others
+		// are still paid.
+		if err := validatePayee(login); err != nil {
+			log.Printf("Skipping payout of %v Shannon to %q: %v. Its balance is left untouched in the backend", amount, login, err)
+			continue
+		}
 
 		// Require active peers before processing
 		if !u.checkPeers() {
@@ -199,23 +236,14 @@ func (u *PayoutsProcessor) process() {
 		log.Printf("Paid %v Shannon to %v, TxHash: %v", amount, login, txHash)
 
 		// Wait for TX confirmation before further payouts
-		for {
-			log.Printf("Waiting for tx confirmation: %v", txHash)
-			time.Sleep(txCheckInterval)
-			receipt, err := u.rpc.GetTxReceipt(txHash)
-			if err != nil {
-				log.Printf("Failed to get tx receipt for %v: %v", txHash, err)
-				continue
-			}
-			// Tx has been mined
-			if receipt != nil && receipt.Confirmed() {
-				if receipt.Successful() {
-					log.Printf("Payout tx successful for %s: %s", login, txHash)
-				} else {
-					log.Printf("Payout tx failed for %s: %s. Address contract throws on incoming tx.", login, txHash)
-				}
-				break
-			}
+		if !u.waitForReceipt(login, txHash) {
+			// The payment is already written and the lock released, so there is nothing to resolve
+			// in the backend. The next tx is not stacked on one that may never be mined: the round
+			// ends here and the remaining payees are paid in a later one.
+			log.Printf("Payout tx %s for %s, %v Shannon, was not confirmed within %v. It is recorded as paid: "+
+				"check the tx in a block explorer and see \"Transaction Didn't Confirm\" in docs/PAYOUTS.md. "+
+				"No further payouts in this round", txHash, login, amount, u.receiptTimeout)
+			break
 		}
 	}
 
@@ -228,6 +256,43 @@ func (u *PayoutsProcessor) process() {
 	// Save redis state to disk
 	if minersPaid > 0 && u.config.BgSave {
 		u.bgSave()
+	}
+}
+
+// validatePayee tells why coins must not be sent to login, or returns nil.
+func validatePayee(login string) error {
+	if util.IsZeroHash(login) {
+		return errors.New("it is the zero address")
+	}
+	if !util.IsValidHexAddress(login) {
+		return errors.New("it is not a 20-byte hex address")
+	}
+	return nil
+}
+
+// waitForReceipt looks the payout tx up until it is mined, and reports whether it was.
+// It gives up after receiptTimeout: a tx that the network dropped is never mined, and waiting
+// for it without a limit kept every later payout waiting until the process was restarted.
+func (u *PayoutsProcessor) waitForReceipt(login, txHash string) bool {
+	deadline := time.Now().Add(u.receiptTimeout)
+	for {
+		log.Printf("Waiting for tx confirmation: %v", txHash)
+		time.Sleep(u.receiptCheckInterval)
+		receipt, err := u.rpc.GetTxReceipt(txHash)
+		if err != nil {
+			log.Printf("Failed to get tx receipt for %v: %v", txHash, err)
+		} else if receipt != nil && receipt.Confirmed() {
+			// Tx has been mined
+			if receipt.Successful() {
+				log.Printf("Payout tx successful for %s: %s", login, txHash)
+			} else {
+				log.Printf("Payout tx failed for %s: %s. Address contract throws on incoming tx.", login, txHash)
+			}
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
 	}
 }
 

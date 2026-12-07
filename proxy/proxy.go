@@ -114,19 +114,42 @@ func NewProxy(cfg *Config, backend *storage.RedisClient) *ProxyServer {
 	return proxy
 }
 
+// Limits on one HTTP mining connection, so that a client that sends its request slowly or never
+// reads the reply cannot hold a connection open for ever (Slowloris). A miner's request is a few
+// hundred bytes and is answered at once, so none of these is reached in normal mining:
+//   - httpReadHeaderTimeout, httpReadTimeout: the request headers, and the whole request.
+//   - httpWriteTimeout: from the end of the headers to the end of the reply. A share that solves
+//     a block is submitted to the node, and the work is read again, before the reply: up to four
+//     node requests, each within the upstream timeout (10s in the example config).
+//   - httpIdleTimeout: a kept-alive connection without a request. Longer than the idle time of
+//     common reverse proxies (60s to 75s in nginx), so that the proxy closes its connections first.
+const (
+	httpReadHeaderTimeout = 10 * time.Second
+	httpReadTimeout       = 30 * time.Second
+	httpWriteTimeout      = 60 * time.Second
+	httpIdleTimeout       = 120 * time.Second
+)
+
 func (s *ProxyServer) Start() {
 	log.Printf("Starting proxy on %v", s.config.Proxy.Listen)
+	err := s.httpServer().ListenAndServe()
+	if err != nil {
+		log.Fatalf("Failed to start proxy: %v", err)
+	}
+}
+
+func (s *ProxyServer) httpServer() *http.Server {
 	r := mux.NewRouter()
 	r.Handle("/{login:0x[0-9a-fA-F]{40}}/{id:[0-9a-zA-Z-_]{1,8}}", s)
 	r.Handle("/{login:0x[0-9a-fA-F]{40}}", s)
-	srv := &http.Server{
-		Addr:           s.config.Proxy.Listen,
-		Handler:        r,
-		MaxHeaderBytes: s.config.Proxy.LimitHeadersSize,
-	}
-	err := srv.ListenAndServe()
-	if err != nil {
-		log.Fatalf("Failed to start proxy: %v", err)
+	return &http.Server{
+		Addr:              s.config.Proxy.Listen,
+		Handler:           r,
+		MaxHeaderBytes:    s.config.Proxy.LimitHeadersSize,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
 	}
 }
 
