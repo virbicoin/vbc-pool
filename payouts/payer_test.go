@@ -38,17 +38,18 @@ const (
 // transactions and mines them, or not.
 type fakeNode struct {
 	sync.Mutex
-	peers     int64
-	locked    bool     // the pool account cannot sign
-	balance   *big.Int // of the pool account, in Wei
-	sendError string   // eth_sendTransaction fails with this message
-	zeroHash  bool     // eth_sendTransaction answers the zero hash, as Parity does when it cannot send
-	mine      bool     // a sent tx gets a receipt
-	mineAfter int      // lookups answered "not mined yet" before the receipt appears
-	status    string   // status of the receipts, 0x1 if empty
-	sent      []map[string]string
-	calls     map[string]int
-	lookups   map[string]int
+	peers        int64
+	locked       bool     // the pool account cannot sign
+	balance      *big.Int // of the pool account, in Wei
+	balanceError string   // eth_getBalance fails with this message
+	sendError    string   // eth_sendTransaction fails with this message
+	zeroHash     bool     // eth_sendTransaction answers the zero hash, as Parity does when it cannot send
+	mine         bool     // a sent tx gets a receipt
+	mineAfter    int      // lookups answered "not mined yet" before the receipt appears
+	status       string   // status of the receipts, 0x1 if empty
+	sent         []map[string]string
+	calls        map[string]int
+	lookups      map[string]int
 }
 
 func newFakeNode() *fakeNode {
@@ -86,6 +87,10 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply["result"] = "0x" + strings.Repeat("ab", 65)
 	case "eth_getBalance":
+		if n.balanceError != "" {
+			fail(n.balanceError)
+			break
+		}
 		reply["result"] = "0x" + n.balance.Text(16)
 	case "eth_sendTransaction":
 		if n.sendError != "" {
@@ -494,6 +499,7 @@ func TestProcessSendsNothingWhenTheNodeIsNotReady(t *testing.T) {
 	}{
 		"too few peers":              {func(n *fakeNode) { n.peers = 1 }, false},
 		"the pool account is locked": {func(n *fakeNode) { n.locked = true }, false},
+		"the pool balance is unread": {func(n *fakeNode) { n.balanceError = "header not found" }, false},
 		"the pool account is short":  {func(n *fakeNode) { n.balance = big.NewInt(1) }, true},
 	}
 	for name, c := range cases {
@@ -516,6 +522,34 @@ func TestProcessSendsNothingWhenTheNodeIsNotReady(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProcessReadsThePoolBalanceAgainInTheNextRound(t *testing.T) {
+	backend := testBackend(t)
+	node := newFakeNode()
+	node.balanceError = "connection reset by peer"
+	u := testProcessor(t, node, backend)
+
+	credit(t, backend, minerA, oneCoin)
+	runRound(t, u)
+
+	if to := node.paidTo(); len(to) != 0 {
+		t.Fatalf("transactions sent to %v while the pool balance could not be read", to)
+	}
+	expectAccount(t, backend, minerA, "1000000000", "", "")
+	expectNothingToResolve(t, backend)
+	if u.halt {
+		t.Fatalf("payouts halted: %v", u.lastFail)
+	}
+
+	// the node answers again: the next round pays, with no restart and nothing to resolve
+	node.set(func(n *fakeNode) { n.balanceError = "" })
+	runRound(t, u)
+	if to := node.paidTo(); len(to) != 1 || to[0] != minerA {
+		t.Fatalf("transactions sent to %v, want %s paid in the next round", to, minerA)
+	}
+	expectAccount(t, backend, minerA, "0", "0", "1000000000")
+	expectNothingToResolve(t, backend)
 }
 
 func TestValidatePayee(t *testing.T) {

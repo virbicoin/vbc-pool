@@ -26,6 +26,9 @@ An account that fails this check is skipped and named in the log (`Skipping payo
 If any of checks fails, module will not even try to continue.
 
 * Check if we have enough money for payout (should not happen under normal circumstances)
+
+If the node cannot tell the pool's balance (it is restarting or unreachable), the round ends there, as for the checks above: nothing is locked or deducted, and the next round (after `interval`) reads the balance again. If the balance is too low for the payment, payouts halt.
+
 * Lock payments
 
 If payments can't be locked (another lock exist, usually after a failure) module will halt payouts.

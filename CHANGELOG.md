@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### Payouts: A Failed Read of the Pool Balance Ends the Round Instead of Halting - December 8, 2026
+
+- **Payouts no longer halt when the node cannot tell the pool's balance**: before each payment the module reads the pool account's balance with `eth_getBalance`. When that request failed (the node restarting or briefly unreachable), the module set its `halt` flag, and every later round only logged "Payments suspended due to last critical error" until the process was restarted
+  - Nothing is locked or debited before that read, so the round now ends there and the next round reads the balance again, as it already did when the node had too few peers or the pool account was locked
+  - A balance that is too low for the payment still halts payouts, and so do errors once a payment has started (locking, debiting, sending, writing the payment)
+  - `payouts/payer_test.go`: a round whose balance read fails sends and locks nothing and does not halt, and the next round pays
+
 #### Payouts: Payee Address Check and a Limit on the Wait for a Receipt - December 7, 2026
 
 - **A payout no longer waits for ever for a transaction that is not mined**: after sending a payment the module looked its receipt up every 5 seconds without a limit. A transaction the network had dropped is never mined, so the module stayed in that loop until the process was restarted and no other miner was paid in the meantime

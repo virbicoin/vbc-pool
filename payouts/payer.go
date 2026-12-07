@@ -181,8 +181,11 @@ func (u *PayoutsProcessor) process() {
 		// Check if we have enough funds
 		poolBalance, err := u.rpc.GetBalance(u.config.Address)
 		if err != nil {
-			u.halt = true
-			u.lastFail = err
+			// Nothing is locked or debited yet, so this ends the round like the two checks above and
+			// the next round reads the balance again. It used to halt payouts: a node that was
+			// restarting or briefly unreachable stopped every later payout until the process was
+			// restarted.
+			log.Println("Unable to process payouts, failed to retrieve the pool balance from node:", err)
 			break
 		}
 		if poolBalance.Cmp(amountInWei) < 0 {
