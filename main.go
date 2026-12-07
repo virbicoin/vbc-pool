@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/yvasiyarov/gorelic"
-
 	"github.com/virbicoin/vbc-pool/api"
 	"github.com/virbicoin/vbc-pool/payouts"
 	"github.com/virbicoin/vbc-pool/proxy"
@@ -64,19 +62,6 @@ func startPayoutsProcessor() {
 	u.Start()
 }
 
-func startNewrelic() {
-	// A key left in the config must not start the agent when newrelicEnabled is false.
-	if cfg.NewrelicEnabled && len(cfg.NewrelicKey) > 0 {
-		nr := gorelic.NewAgent()
-		nr.Verbose = cfg.NewrelicVerbose
-		nr.NewrelicLicense = cfg.NewrelicKey
-		nr.NewrelicName = cfg.NewrelicName
-		if err := nr.Run(); err != nil {
-			log.Printf("Failed to start New Relic agent: %v", err)
-		}
-	}
-}
-
 func readConfig(cfg *proxy.Config) {
 	configFileName := "config.json"
 	if len(os.Args) > 1 {
@@ -102,7 +87,7 @@ func main() {
 	// Parse command line flags
 	var showVersion = flag.Bool("version", false, "Show version information")
 	flag.Parse()
-	
+
 	if *showVersion {
 		printVersion()
 		os.Exit(0)
@@ -116,8 +101,6 @@ func main() {
 		runtime.GOMAXPROCS(cfg.Threads)
 		log.Printf("Running with %v threads", cfg.Threads)
 	}
-
-	startNewrelic()
 
 	backend = storage.NewRedisClient(&cfg.Redis, cfg.Coin)
 	pong, err := backend.Check()

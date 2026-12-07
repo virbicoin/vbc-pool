@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Auto-corrects already-overflowed values on startup by recalculating from `totalRequests × amount`
   - Frontend API now properly passes `totalSentFormatted` from backend
 
+### Removed
+
+#### New Relic Agent (gorelic) - December 8, 2026
+
+- Removed the `gorelic` agent and the `newrelicEnabled` / `newrelicName` / `newrelicKey` / `newrelicVerbose` settings
+  - It reported through New Relic's Plugins platform, which New Relic shut down in 2021, so it could no longer send anything
+  - It was off unless `newrelicEnabled` was true. Old config files that still carry the four keys load as before (unknown keys are ignored)
+
 ### Fixed
 
 #### Payouts: A Failed Read of the Pool Balance Ends the Round Instead of Halting - December 8, 2026
