@@ -76,12 +76,13 @@ func makeSeedHash(epoch uint64) (sh common.Hash) {
 	return sh
 }
 
-func (s *ProxyServer) processShare(login, id, ip string, t *BlockTemplate, params []string) (bool, bool) {
+// processShare checks a share against shareDiff, the difficulty of the miner's port, and records it
+// with that difficulty. It gives whether the share was already known, and whether it is valid.
+func (s *ProxyServer) processShare(login, id, ip string, shareDiff int64, t *BlockTemplate, params []string) (bool, bool) {
 	nonceHex := params[0]
 	hashNoNonce := params[1]
 	mixDigest := params[2]
 	nonce, _ := strconv.ParseUint(strings.Replace(nonceHex, "0x", "", -1), 16, 64)
-	shareDiff := s.config.Proxy.Difficulty
 
 	h, ok := t.headers[hashNoNonce]
 	if !ok {

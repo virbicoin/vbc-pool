@@ -11,8 +11,8 @@ import (
 )
 
 func testHTTPServer() *http.Server {
-	s := &ProxyServer{config: &Config{Proxy: Proxy{Listen: "127.0.0.1:8888", LimitHeadersSize: 1024}}}
-	return s.httpServer()
+	s := &ProxyServer{config: &Config{Proxy: Proxy{LimitHeadersSize: 1024}}}
+	return s.httpServer(newPort(Port{Difficulty: 2000000000, Http: "127.0.0.1:8888"}))
 }
 
 func TestHTTPServerLimitsEveryPhaseOfAConnection(t *testing.T) {

@@ -437,6 +437,39 @@ I recommend this deployment strategy:
 * Unlocker and payouts instance - 1x each (strict!)
 * API instance - 1x
 
+#### Several ports in one process
+
+One mining instance can serve several ports, each with its own share difficulty, instead of one
+process and one config file per port. List them in `proxy.ports`, which replaces `listen`,
+`difficulty` and `stratum.listen` (those describe a single port, and a config with both is refused):
+
+```javascript
+  "proxy": {
+    "enabled": true,
+    // Each port: the share difficulty its miners work to, its stratum address, its HTTP mining
+    // address. Leave out the address a port does not need, but give it at least one.
+    "ports": [
+      { "difficulty": 2000000000,  "stratum": "0.0.0.0:8002", "http": "0.0.0.0:8882" },
+      { "difficulty": 44000000000, "stratum": "0.0.0.0:8004", "http": "0.0.0.0:8884" },
+      { "difficulty": 99000000000, "stratum": "0.0.0.0:8009", "http": "0.0.0.0:8889" }
+    ],
+    // Settings of every stratum port (maxConn counts for each port)
+    "stratum": {
+      "enabled": true,
+      "timeout": "120s",
+      "maxConn": 8192
+    },
+    ...
+  }
+```
+
+The ports share one connection to the node, one Redis connection pool and one policy (bans and
+connection limits). Every port gets new work at the same moment, each with its own share target, and
+a share is checked against, and credited with, the difficulty of the port the miner came in on.
+
+`name` is per process. The API leaves out a process that has not written its state for 10 minutes,
+so the state of an instance that was renamed or stopped drops out by itself.
+
 #### Redis with a standby (Sentinel)
 
 Instead of a fixed `endpoint`, the pool can ask [Redis Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/)

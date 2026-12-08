@@ -25,20 +25,31 @@ type ProxyServer struct {
 	upstream           int32
 	upstreams          []*rpc.RPCClient
 	backend            *storage.RedisClient
-	diff               string
+	ports              []*port
 	policy             *policy.PolicyServer
 	hashrateExpiration time.Duration
 	failsCount         int64
 
-	// Stratum
+	// Stratum: the sessions of every stratum port (nil when no port has stratum)
 	sessionsMu sync.RWMutex
 	sessions   map[*Session]struct{}
 	timeout    time.Duration
 }
 
+// port is a mining port as the proxy serves it.
+type port struct {
+	Port
+	target string // the share target its miners get with every job, from the difficulty
+}
+
+func newPort(p Port) *port {
+	return &port{Port: p, target: util.GetTargetHex(p.Difficulty)}
+}
+
 type Session struct {
-	ip  string
-	enc *json.Encoder
+	ip   string
+	enc  *json.Encoder
+	port *port // the port the miner came in on: its share difficulty
 
 	// Stratum
 	sync.Mutex
@@ -50,10 +61,17 @@ func NewProxy(cfg *Config, backend *storage.RedisClient) *ProxyServer {
 	if len(cfg.Name) == 0 {
 		log.Fatal("You must set instance name")
 	}
+	ports, err := cfg.Proxy.MiningPorts()
+	if err != nil {
+		log.Fatalf("Config error: %v", err)
+	}
 	policy := policy.Start(&cfg.Proxy.Policy, backend)
 
 	proxy := &ProxyServer{config: cfg, backend: backend, policy: policy}
-	proxy.diff = util.GetTargetHex(cfg.Proxy.Difficulty)
+	for _, p := range ports {
+		proxy.ports = append(proxy.ports, newPort(p))
+		log.Printf("Port: share difficulty %d, stratum %q, HTTP %q", p.Difficulty, p.Stratum, p.Http)
+	}
 
 	proxy.upstreams = make([]*rpc.RPCClient, len(cfg.Upstream))
 	for i, v := range cfg.Upstream {
@@ -62,9 +80,15 @@ func NewProxy(cfg *Config, backend *storage.RedisClient) *ProxyServer {
 	}
 	log.Printf("Default upstream: %s => %s", proxy.rpc().Name, proxy.rpc().Url)
 
-	if cfg.Proxy.Stratum.Enabled {
-		proxy.sessions = make(map[*Session]struct{})
-		go proxy.ListenTCP()
+	for _, p := range proxy.ports {
+		if p.Stratum == "" {
+			continue
+		}
+		if proxy.sessions == nil {
+			proxy.sessions = make(map[*Session]struct{})
+			proxy.timeout = util.MustParseDuration(cfg.Proxy.Stratum.Timeout)
+		}
+		go proxy.ListenTCP(p)
 	}
 
 	proxy.fetchBlockTemplate()
@@ -130,20 +154,29 @@ const (
 	httpIdleTimeout       = 120 * time.Second
 )
 
+// Start opens the HTTP mining port of every port that has one.
 func (s *ProxyServer) Start() {
-	log.Printf("Starting proxy on %v", s.config.Proxy.Listen)
-	err := s.httpServer().ListenAndServe()
-	if err != nil {
-		log.Fatalf("Failed to start proxy: %v", err)
+	for _, p := range s.ports {
+		if p.Http == "" {
+			continue
+		}
+		go func(p *port) {
+			log.Printf("Starting proxy on %v", p.Http)
+			err := s.httpServer(p).ListenAndServe()
+			if err != nil {
+				log.Fatalf("Failed to start proxy: %v", err)
+			}
+		}(p)
 	}
 }
 
-func (s *ProxyServer) httpServer() *http.Server {
+func (s *ProxyServer) httpServer(p *port) *http.Server {
+	h := &httpPort{s: s, port: p}
 	r := mux.NewRouter()
-	r.Handle("/{login:0x[0-9a-fA-F]{40}}/{id:[0-9a-zA-Z-_]{1,8}}", s)
-	r.Handle("/{login:0x[0-9a-fA-F]{40}}", s)
+	r.Handle("/{login:0x[0-9a-fA-F]{40}}/{id:[0-9a-zA-Z-_]{1,8}}", h)
+	r.Handle("/{login:0x[0-9a-fA-F]{40}}", h)
 	return &http.Server{
-		Addr:              s.config.Proxy.Listen,
+		Addr:              p.Http,
 		Handler:           r,
 		MaxHeaderBytes:    s.config.Proxy.LimitHeadersSize,
 		ReadHeaderTimeout: httpReadHeaderTimeout,
@@ -175,14 +208,21 @@ func (s *ProxyServer) checkUpstreams() {
 	}
 }
 
-func (s *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// httpPort serves HTTP mining on one port.
+type httpPort struct {
+	s    *ProxyServer
+	port *port
+}
+
+func (h *httpPort) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s := h.s
 	if r.Method != "POST" {
 		s.writeError(w, 405, "rpc: POST method required, received "+r.Method)
 		return
 	}
 	ip := s.remoteAddr(r)
 	if !s.policy.IsBanned(ip) {
-		s.handleClient(w, r, ip)
+		s.handleClient(w, r, ip, h.port)
 	}
 }
 
@@ -197,7 +237,7 @@ func (s *ProxyServer) remoteAddr(r *http.Request) string {
 	return ip
 }
 
-func (s *ProxyServer) handleClient(w http.ResponseWriter, r *http.Request, ip string) {
+func (s *ProxyServer) handleClient(w http.ResponseWriter, r *http.Request, ip string, p *port) {
 	if r.ContentLength > s.config.Proxy.LimitBodySize {
 		log.Printf("Socket flood from %s", ip)
 		s.policy.ApplyMalformedPolicy(ip)
@@ -207,7 +247,7 @@ func (s *ProxyServer) handleClient(w http.ResponseWriter, r *http.Request, ip st
 	r.Body = http.MaxBytesReader(w, r.Body, s.config.Proxy.LimitBodySize)
 	defer r.Body.Close()
 
-	cs := &Session{ip: ip, enc: json.NewEncoder(w)}
+	cs := &Session{ip: ip, enc: json.NewEncoder(w), port: p}
 	dec := json.NewDecoder(r.Body)
 	for {
 		var req JSONRpcReq
@@ -287,7 +327,7 @@ func (cs *Session) handleMessage(s *ProxyServer, r *http.Request, req *JSONRpcRe
 			}
 		}
 	case "eth_getBlockByNumber":
-		reply := s.handleGetBlockByNumberRPC()
+		reply := s.handleGetBlockByNumberRPC(cs)
 		if err := cs.sendResult(req.Id, reply); err != nil {
 			log.Printf("Failed to send result: %v", err)
 		}

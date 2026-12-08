@@ -8,19 +8,15 @@ import (
 	"log"
 	"net"
 	"time"
-
-	"github.com/virbicoin/vbc-pool/util"
 )
 
 const (
 	MaxReqSize = 1024
 )
 
-func (s *ProxyServer) ListenTCP() {
-	timeout := util.MustParseDuration(s.config.Proxy.Stratum.Timeout)
-	s.timeout = timeout
-
-	addr, err := net.ResolveTCPAddr("tcp", s.config.Proxy.Stratum.Listen)
+// ListenTCP opens the stratum port of p and takes its miners.
+func (s *ProxyServer) ListenTCP(p *port) {
+	addr, err := net.ResolveTCPAddr("tcp", p.Stratum)
 	if err != nil {
 		log.Fatalf("Error: %v", err)
 	}
@@ -28,14 +24,21 @@ func (s *ProxyServer) ListenTCP() {
 	if err != nil {
 		log.Fatalf("Error: %v", err)
 	}
-	defer server.Close()
+	log.Printf("Stratum listening on %s", p.Stratum)
+	s.serveTCP(server, p)
+}
 
-	log.Printf("Stratum listening on %s", s.config.Proxy.Stratum.Listen)
+// serveTCP takes the miners that connect to server, the stratum port of p, until it is closed.
+func (s *ProxyServer) serveTCP(server *net.TCPListener, p *port) {
+	defer server.Close()
 	var accept = make(chan int, s.config.Proxy.Stratum.MaxConn)
 	n := 0
 
 	for {
 		conn, err := server.AcceptTCP()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
 			continue
 		}
@@ -50,7 +53,7 @@ func (s *ProxyServer) ListenTCP() {
 			continue
 		}
 		n += 1
-		cs := &Session{conn: conn, ip: ip}
+		cs := &Session{conn: conn, ip: ip, port: p}
 
 		accept <- n
 		go func(cs *Session) {
@@ -194,7 +197,11 @@ func (s *ProxyServer) broadcastNewJobs() {
 	if t == nil || len(t.Header) == 0 || s.isSick() {
 		return
 	}
-	reply := []string{t.Header, t.Seed, s.diff}
+	// the same work on every port, each with its own share target
+	replies := make(map[*port][]string, len(s.ports))
+	for _, p := range s.ports {
+		replies[p] = []string{t.Header, t.Seed, p.target}
+	}
 
 	s.sessionsMu.RLock()
 	defer s.sessionsMu.RUnlock()
@@ -211,6 +218,7 @@ func (s *ProxyServer) broadcastNewJobs() {
 		bcast <- n
 
 		go func(cs *Session) {
+			reply := replies[cs.port]
 			err := cs.pushNewJob(&reply)
 			<-bcast
 			if err != nil {

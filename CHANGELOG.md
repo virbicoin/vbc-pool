@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Several Mining Ports in One Process - December 9, 2026
+
+- **One process can serve several mining ports, each with its own share difficulty.** A `ports` list in the `proxy` section (`difficulty`, and a `stratum` and/or `http` address for each) replaces one process and one config file per port. See [Several ports in one process](README.md#several-ports-in-one-process)
+  - The ports share one connection to the node (one `eth_getWork` poll instead of one per port), one Redis connection pool and one policy. New work goes to every port at the same moment, each with its own share target
+  - A share is checked against, and credited with, the difficulty of the port the miner came in on; `eth_getBlockByNumber` on an HTTP port gives that port's difficulty, as it gave the single port's before
+  - A config without `ports` works as before. One that has `ports` and also `listen`, `difficulty` or `stratum.listen` is refused at start, as is a port with no difficulty or no address, or a stratum address while `stratum.enabled` is false
+  - The stratum accept loop ends when its listener is closed (it looped on the error before)
+
 #### Redis Sentinel - December 8, 2026
 
 - **The pool can follow a Redis master that Sentinel moves.** With a `sentinel` object in the `redis` section (`name`, `nodes`, and optionally `password` and `addressMap`) the pool asks the Sentinels where the master is instead of using `endpoint`. When Sentinel promotes a replica, the pool drops its connections to the old master and opens new ones to the new master. Without `sentinel` nothing changes. See [Redis with a standby (Sentinel)](README.md#redis-with-a-standby-sentinel)
