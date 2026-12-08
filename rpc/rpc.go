@@ -193,6 +193,9 @@ func (r *RPCClient) SubmitBlock(params []string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if rpcResp.Result == nil {
+		return false, errors.New("eth_submitWork answered without a result")
+	}
 	var reply bool
 	err = json.Unmarshal(*rpcResp.Result, &reply)
 	return reply, err

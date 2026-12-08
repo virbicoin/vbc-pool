@@ -1,0 +1,159 @@
+package proxy
+
+import (
+	"context"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/virbicoin/vbc-pool/rpc"
+)
+
+// roundSharesOf is what the proxy has credited to the current round so far.
+func roundSharesOf(t *testing.T, s *ProxyServer, prefix string) int64 {
+	t.Helper()
+	n, err := s.backend.Client().HGet(context.Background(), prefix+":stats", "roundShares").Int64()
+	if err != nil && err != redis.Nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// blockCandidatesOf is how many blocks the proxy has recorded as found.
+func blockCandidatesOf(t *testing.T, s *ProxyServer, prefix string) int64 {
+	t.Helper()
+	n, err := s.backend.Client().ZCard(context.Background(), prefix+":blocks:candidates").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// errorMessage is the message of the error in a reply, or "" when it has none.
+func errorMessage(resp JSONRpcResp) string {
+	e, _ := resp.Error.(map[string]interface{})
+	m, _ := e["message"].(string)
+	return m
+}
+
+// quickBlockResubmits shortens the pause between two attempts to submit a block for one test.
+func quickBlockResubmits(t *testing.T) {
+	pause := blockSubmitPause
+	blockSubmitPause = time.Millisecond
+	t.Cleanup(func() { blockSubmitPause = pause })
+}
+
+// submitOverStratum logs in on port p and sends the solution of mainnet block 30000 as a share.
+func submitOverStratum(t *testing.T, s *ProxyServer, p *port) JSONRpcResp {
+	t.Helper()
+	c := dialStratum(t, s, p)
+	if resp := c.call(t, "eth_submitLogin", testLogin); resp.Result != true {
+		t.Fatalf("login: %+v", resp)
+	}
+	return c.call(t, "eth_submitWork", mainnetShare()...)
+}
+
+// A share that comes before any work (the node has not answered since the start) is turned away
+// with "Work not ready", over stratum and HTTP, and credits nothing. It used to stop the proxy: the
+// share was checked against a template that did not exist.
+func TestAShareBeforeAnyWorkIsTurnedAway(t *testing.T) {
+	s, low, _, prefix := testPortsProxyWithoutWork(t)
+	if resp := submitOverStratum(t, s, low); errorMessage(resp) != "Work not ready" {
+		t.Errorf("stratum: the share answered %+v, want the error Work not ready", resp)
+	}
+	body := `{"jsonrpc":"2.0","id":3,"method":"eth_submitWork","params":["` + strings.Join(mainnetShare(), `","`) + `"]}`
+	if resp := post(t, s, low, body); errorMessage(resp) != "Work not ready" {
+		t.Errorf("HTTP: the share answered %+v, want the error Work not ready", resp)
+	}
+	if got := roundSharesOf(t, s, prefix); got != 0 {
+		t.Errorf("round shares %d, want none", got)
+	}
+}
+
+// A block's solution goes to the node that gave out the work, even when the proxy has moved to
+// another upstream since: that one does not know the work and would turn the block down. It used to
+// go to whichever upstream was current.
+func TestABlockGoesToTheNodeThatGaveOutItsWork(t *testing.T) {
+	s, _, high, node, prefix := testCappedProxy(t)
+	// The other upstream holds the same work, so that the read of the work after the block finds
+	// nothing new and no new job comes between the share and its answer.
+	other := &fakeNode{calls: map[string]int{}}
+	node.Lock()
+	other.work = node.work
+	node.Unlock()
+	server := httptest.NewServer(other)
+	t.Cleanup(server.Close)
+	// the proxy has moved to the other upstream since it read the work
+	s.upstreams = []*rpc.RPCClient{rpc.NewRPCClient("other", server.URL, "5s"), s.upstreams[0]}
+
+	if resp := submitOverStratum(t, s, high); resp.Result != true || resp.Error != nil {
+		t.Fatalf("the block's solution answered %+v, want true", resp)
+	}
+	if got := node.count("eth_submitWork"); got != 1 {
+		t.Errorf("the node that gave out the work was sent %d blocks, want 1", got)
+	}
+	if got := other.count("eth_submitWork"); got != 0 {
+		t.Errorf("the other upstream was sent %d blocks, want none", got)
+	}
+	if got := blockCandidatesOf(t, s, prefix); got != 1 {
+		t.Errorf("%d block candidates, want 1", got)
+	}
+}
+
+// A block's solution goes to the node again while it gives no answer, and is recorded as a block
+// when an attempt gets through. It used to be dropped after one failed attempt.
+func TestABlockIsSentAgainWhileTheNodeGivesNoAnswer(t *testing.T) {
+	quickBlockResubmits(t)
+	s, _, high, node, prefix := testCappedProxy(t)
+	node.Lock()
+	node.failSubmits = blockSubmitAttempts - 1
+	node.Unlock()
+
+	if resp := submitOverStratum(t, s, high); resp.Result != true || resp.Error != nil {
+		t.Fatalf("the block's solution answered %+v, want true", resp)
+	}
+	if got := node.count("eth_submitWork"); got != blockSubmitAttempts {
+		t.Errorf("the node was sent the block %d times, want %d", got, blockSubmitAttempts)
+	}
+	if got := blockCandidatesOf(t, s, prefix); got != 1 {
+		t.Errorf("%d block candidates, want 1", got)
+	}
+}
+
+// A block's solution that the node turns down, or never answers for, is still a valid share: it is
+// answered as valid and credited with the share difficulty, and no block is recorded. It used to
+// count as an invalid share when the node turned it down, and to credit nothing when the node gave
+// no answer.
+func TestABlockTheNodeDoesNotTakeIsCreditedAsAShare(t *testing.T) {
+	quickBlockResubmits(t)
+	shareDiff := mainnetBlocks[1].difficulty.Int64() // the high port's share difficulty for this work
+	for _, c := range []struct {
+		name     string
+		set      func(*fakeNode)
+		attempts int
+	}{
+		{"turned down", func(n *fakeNode) { n.rejectBlocks = true }, 1},
+		{"no answer", func(n *fakeNode) { n.failSubmits = blockSubmitAttempts + 1 }, blockSubmitAttempts},
+	} {
+		s, _, high, node, prefix := testCappedProxy(t)
+		node.Lock()
+		c.set(node)
+		node.Unlock()
+
+		if resp := submitOverStratum(t, s, high); resp.Result != true || resp.Error != nil {
+			t.Errorf("%s: the block's solution answered %+v, want true", c.name, resp)
+		}
+		if got := node.count("eth_submitWork"); got != c.attempts {
+			t.Errorf("%s: the node was sent the block %d times, want %d", c.name, got, c.attempts)
+		}
+		if got := blockCandidatesOf(t, s, prefix); got != 0 {
+			t.Errorf("%s: %d block candidates, want none", c.name, got)
+		}
+		if got := roundSharesOf(t, s, prefix); got != shareDiff {
+			t.Errorf("%s: round shares %d, want the share's difficulty %d", c.name, got, shareDiff)
+		}
+	}
+}

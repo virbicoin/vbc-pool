@@ -164,8 +164,9 @@ func NewProxy(cfg *Config, backend *storage.RedisClient) *ProxyServer {
 // hundred bytes and is answered at once, so none of these is reached in normal mining:
 //   - httpReadHeaderTimeout, httpReadTimeout: the request headers, and the whole request.
 //   - httpWriteTimeout: from the end of the headers to the end of the reply. A share that solves
-//     a block is submitted to the node, and the work is read again, before the reply: up to four
-//     node requests, each within the upstream timeout (10s in the example config).
+//     a block is submitted to the node (again while it gives no answer, with no new attempt after
+//     15s: see blockSubmitWindow), and the work is read again, before the reply: each node request
+//     within the upstream timeout (10s in the example config), about 50s at the very worst.
 //   - httpIdleTimeout: a kept-alive connection without a request. Longer than the idle time of
 //     common reverse proxies (60s to 75s in nginx), so that the proxy closes its connections first.
 const (

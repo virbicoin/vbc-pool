@@ -69,6 +69,12 @@ func (s *ProxyServer) handleSubmitRPC(cs *Session, login, id string, params []st
 		return false, &ErrorReply{Code: -1, Message: "Malformed PoW result"}
 	}
 	t := s.currentBlockTemplate()
+	if t == nil {
+		// No work has come from the node since the start (it does not answer yet), so there is
+		// nothing to check the share against; the miner is not at fault and is not counted against
+		log.Printf("Share from %s@%s before any work", login, cs.ip)
+		return false, &ErrorReply{Code: 0, Message: "Work not ready"}
+	}
 	exist, validShare := s.processShare(login, id, cs.ip, cs.port, t, params)
 	ok := s.policy.ApplySharePolicy(cs.ip, !exist && validShare)
 

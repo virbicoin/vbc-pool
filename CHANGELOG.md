@@ -69,6 +69,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### Block Solutions: Sent to the Node That Gave Out the Work, and Again When It Gives No Answer - December 9, 2026
+
+- **A block's solution goes to the node that gave out its work**, also when the proxy has moved to another upstream since. Another node does not know the work and turns the block down; before, the solution went to whichever upstream was current
+- **When that node gives no answer or an error, the solution is sent to it again**: up to three attempts, and none after 15 seconds, as the miner waits for the answer. The node keeps its work for several blocks, so a solution whose first attempt never reached it still makes the block. When only the answer was lost, Gvbc takes the same solution again; Ovbc answers false, the block being already in its chain
+- **A block's solution that the node does not take is credited as a share**: it meets the share difficulty. Before, one the node turned down counted as an invalid share, and one it gave no answer for credited nothing
+- **A share that comes before any work no longer stops the proxy.** When the node had not answered since the start, the share was checked against a template that did not exist, and a stratum share then stopped the whole process. It is now answered "Work not ready" and not counted against the miner
+- An `eth_submitWork` answer without a result is an error instead of a stop
+- `proxy/submit_test.go`: a share before any work, over stratum and HTTP; a block after a move to another upstream; a node that answers only the third attempt; a node that turns the block down or never answers (all four failed before this fix)
+
 #### Mining Ports: Blocks Are No Longer Lost on a Port Above the Network's Difficulty - December 9, 2026
 
 - **While the network's difficulty is below a port's, the port gives its miners the block's share target, and checks and credits their shares at the block's difficulty.** Before, it gave the port's own target. A miner sends only the solutions that meet the target it is given, so every block solution between the two difficulties was kept back: at a network difficulty of about 17 billion, a port at 44 billion lost about 6 blocks in 10 and one at 99 billion about 8 in 10

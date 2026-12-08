@@ -7,10 +7,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"golang.org/x/crypto/sha3"
+
+	"github.com/virbicoin/vbc-pool/rpc"
 )
 
 const (
@@ -76,9 +79,40 @@ func makeSeedHash(epoch uint64) (sh common.Hash) {
 	return sh
 }
 
+// A block solution goes to the node that gave out its work, and again to that node while it gives
+// no answer or an error (a timeout, a dropped connection), up to blockSubmitAttempts times and no
+// new attempt after blockSubmitWindow: the miner waits for the answer. The node keeps its work for
+// several blocks, so a solution whose first attempt never reached it still makes the block. When
+// only the answer was lost, Gvbc takes the same solution again and answers true; Ovbc answers false
+// (the block is already in its chain), and the solution is credited as a share, as it is whenever
+// the node does not take it.
+var (
+	blockSubmitAttempts = 3
+	blockSubmitPause    = 500 * time.Millisecond
+	blockSubmitWindow   = 15 * time.Second
+)
+
+// submitBlock sends a block solution to node, the upstream that gave out its work (the current
+// upstream when that is not known): another node does not know the work and turns it down.
+func (s *ProxyServer) submitBlock(node *rpc.RPCClient, params []string) (bool, error) {
+	if node == nil {
+		node = s.rpc()
+	}
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		ok, err := node.SubmitBlock(params)
+		if err == nil || attempt >= blockSubmitAttempts || time.Since(start) >= blockSubmitWindow {
+			return ok, err
+		}
+		log.Printf("Block submission to %s failed (%v): sending it again", node.Name, err)
+		time.Sleep(blockSubmitPause)
+	}
+}
+
 // processShare checks a share against the share difficulty of the miner's port p for the work it
-// solves (the port's, or the block's when that is lower), and records it with that difficulty. It
-// gives whether the share was already known, and whether it is valid.
+// solves (the port's, or the block's when that is lower), and records it with that difficulty. A
+// share that also solves the block goes to the node, and is recorded as a block when the node takes
+// it, else as a share. It gives whether the share was already known, and whether it is valid.
 func (s *ProxyServer) processShare(login, id, ip string, p *port, t *BlockTemplate, params []string) (bool, bool) {
 	nonceHex := params[0]
 	hashNoNonce := params[1]
@@ -113,13 +147,13 @@ func (s *ProxyServer) processShare(login, id, ip string, p *port, t *BlockTempla
 	}
 
 	if verifyBlock(block) {
-		ok, err := s.rpc().SubmitBlock(params)
-		if err != nil {
-			log.Printf("Block submission failure at height %v for %v: %v", h.height, t.Header, err)
-		} else if !ok {
-			log.Printf("Block rejected at height %v for %v", h.height, t.Header)
-			return false, false
-		} else {
+		ok, err := s.submitBlock(h.upstream, params)
+		switch {
+		case err != nil:
+			log.Printf("Block submission failure at height %v for %v: %v (credited as a share)", h.height, hashNoNonce, err)
+		case !ok:
+			log.Printf("Block rejected at height %v for %v (credited as a share)", h.height, hashNoNonce)
+		default:
 			s.fetchBlockTemplate()
 			exist, err := s.backend.WriteBlock(login, id, params, shareDiff, h.diff.Int64(), h.height, s.hashrateExpiration)
 			if exist {
@@ -131,15 +165,15 @@ func (s *ProxyServer) processShare(login, id, ip string, p *port, t *BlockTempla
 				log.Printf("Inserted block %v to backend", h.height)
 			}
 			log.Printf("Block found by miner %v@%v at height %d", login, ip, h.height)
+			return false, true
 		}
-	} else {
-		exist, err := s.backend.WriteShare(login, id, params, shareDiff, h.height, s.hashrateExpiration)
-		if exist {
-			return true, false
-		}
-		if err != nil {
-			log.Println("Failed to insert share data into backend:", err)
-		}
+	}
+	exist, err := s.backend.WriteShare(login, id, params, shareDiff, h.height, s.hashrateExpiration)
+	if exist {
+		return true, false
+	}
+	if err != nil {
+		log.Println("Failed to insert share data into backend:", err)
 	}
 	return false, true
 }

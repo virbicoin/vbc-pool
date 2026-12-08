@@ -12,11 +12,16 @@ import (
 	"github.com/virbicoin/vbc-pool/rpc"
 )
 
-// fakeNode answers eth_getWork with the work it holds, and the pending block of height 0x10.
+// fakeNode answers eth_getWork with the work it holds, and the pending block of height 0x10. It
+// takes every block (eth_submitWork answers true) unless rejectBlocks is set, and gives no answer to
+// the next failSubmits blocks (a reply that is not JSON, as from a proxy in front of a node that is
+// down).
 type fakeNode struct {
 	sync.Mutex
-	work  []string
-	calls map[string]int
+	work         []string
+	calls        map[string]int
+	rejectBlocks bool
+	failSubmits  int
 }
 
 func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,7 +46,12 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "eth_blockNumber":
 		result = "0xf"
 	case "eth_submitWork":
-		result = true
+		if n.failSubmits > 0 {
+			n.failSubmits--
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		result = !n.rejectBlocks
 	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"jsonrpc": "2.0", "id": 0, "result": result})
 }

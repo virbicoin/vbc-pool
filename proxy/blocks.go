@@ -18,6 +18,9 @@ const maxBacklog = 3
 type heightDiffPair struct {
 	diff   *big.Int
 	height uint64
+	// upstream is the node that gave out the work: only it knows the work, so a solution of the
+	// block goes to it, even when the proxy has moved to another upstream since
+	upstream *rpc.RPCClient
 }
 
 type BlockTemplate struct {
@@ -84,8 +87,9 @@ func (s *ProxyServer) fetchBlockTemplate() {
 	}
 	// Copy job backlog and add current one
 	newTemplate.headers[reply[0]] = heightDiffPair{
-		diff:   util.TargetHexToDiff(reply[2]),
-		height: height,
+		diff:     util.TargetHexToDiff(reply[2]),
+		height:   height,
+		upstream: rpc,
 	}
 	if t != nil {
 		for k, v := range t.headers {

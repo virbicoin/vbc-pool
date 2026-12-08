@@ -98,6 +98,23 @@ const testLogin = "0x1111111111111111111111111111111111111111"
 // work's block difficulty is out of reach, so a share never counts as a block. It records shares in
 // the Redis on 127.0.0.1:6379, as the storage tests do, under a prefix of its own that it clears.
 func testPortsProxy(t *testing.T) (s *ProxyServer, low, high *port, prefix string) {
+	s, low, high, prefix = testPortsProxyWithoutWork(t)
+	b := mainnetBlocks[1]
+	s.blockTemplate.Store(&BlockTemplate{
+		Header:               b.hashNoNonce.Hex(),
+		Seed:                 seed,
+		Height:               b.number,
+		Difficulty:           b.difficulty,
+		GetPendingBlockCache: &rpc.GetBlockReplyPart{Number: "0x7530", Difficulty: "0xcf7e24335c"},
+		headers: map[string]heightDiffPair{
+			b.hashNoNonce.Hex(): {diff: new(big.Int).Lsh(big.NewInt(1), 200), height: b.number},
+		},
+	})
+	return s, low, high, prefix
+}
+
+// testPortsProxyWithoutWork is testPortsProxy before any work has come from the node.
+func testPortsProxyWithoutWork(t *testing.T) (s *ProxyServer, low, high *port, prefix string) {
 	prefix = fmt.Sprintf("proxytest%d", time.Now().UnixNano())
 	backend := storage.NewRedisClient(&storage.Config{Endpoint: "127.0.0.1:6379"}, prefix)
 	if _, err := backend.Check(); err != nil {
@@ -125,17 +142,6 @@ func testPortsProxy(t *testing.T) (s *ProxyServer, low, high *port, prefix strin
 		timeout:            time.Minute,
 		hashrateExpiration: time.Hour,
 	}
-	b := mainnetBlocks[1]
-	s.blockTemplate.Store(&BlockTemplate{
-		Header:               b.hashNoNonce.Hex(),
-		Seed:                 seed,
-		Height:               b.number,
-		Difficulty:           b.difficulty,
-		GetPendingBlockCache: &rpc.GetBlockReplyPart{Number: "0x7530", Difficulty: "0xcf7e24335c"},
-		headers: map[string]heightDiffPair{
-			b.hashNoNonce.Hex(): {diff: new(big.Int).Lsh(big.NewInt(1), 200), height: b.number},
-		},
-	})
 	return s, low, high, prefix
 }
 
@@ -308,8 +314,8 @@ func TestShareDifficultyIsThePortsOrTheBlocksWhenLower(t *testing.T) {
 }
 
 // testCappedProxy is testPortsProxy with the work at the real difficulty of mainnet block 30000,
-// which is above the low port's difficulty and below the high port's, and a node that takes the
-// blocks the proxy submits.
+// which is above the low port's difficulty and below the high port's, given out by a node that
+// takes the blocks the proxy submits.
 func testCappedProxy(t *testing.T) (s *ProxyServer, low, high *port, node *fakeNode, prefix string) {
 	s, low, high, prefix = testPortsProxy(t)
 	b := mainnetBlocks[1]
@@ -317,8 +323,6 @@ func testCappedProxy(t *testing.T) (s *ProxyServer, low, high *port, node *fakeN
 		t.Fatal("the block's difficulty is not between the ports'")
 	}
 	tpl := *s.currentBlockTemplate()
-	tpl.headers = map[string]heightDiffPair{tpl.Header: {diff: b.difficulty, height: b.number}}
-	s.blockTemplate.Store(&tpl)
 
 	// The node holds the same work: a block found is followed by a read of the work, which finds
 	// nothing new, so no new job comes between a share and its answer.
@@ -326,7 +330,11 @@ func testCappedProxy(t *testing.T) (s *ProxyServer, low, high *port, node *fakeN
 	node.setWork(tpl.Header, tpl.Seed, util.GetTargetHex(b.difficulty.Int64()), "0x7530")
 	server := httptest.NewServer(node)
 	t.Cleanup(server.Close)
-	s.upstreams = []*rpc.RPCClient{rpc.NewRPCClient("node", server.URL, "5s")}
+	upstream := rpc.NewRPCClient("node", server.URL, "5s")
+	s.upstreams = []*rpc.RPCClient{upstream}
+
+	tpl.headers = map[string]heightDiffPair{tpl.Header: {diff: b.difficulty, height: b.number, upstream: upstream}}
+	s.blockTemplate.Store(&tpl)
 	return s, low, high, node, prefix
 }
 
