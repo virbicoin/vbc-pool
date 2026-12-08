@@ -90,6 +90,16 @@ function RewardBadge({
   );
 }
 
+function OrphanBadge() {
+  const { t } = useTranslation();
+  return (
+    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-sm font-medium bg-red-900/30 text-red-300 border border-red-700/50">
+      <ExclamationTriangleIcon className="w-4 h-4" />
+      {t("blocks.orphan")}
+    </span>
+  );
+}
+
 export default function BlocksTable({ blocks, type }: BlocksTableProps) {
   const { t } = useTranslation();
 
@@ -102,35 +112,27 @@ export default function BlocksTable({ blocks, type }: BlocksTableProps) {
     );
   }
 
+  // The table fits the screen without scrolling sideways: below 1024 pixels it leaves out the hash
+  // (the height links to the block, and an orphan is marked in the reward's place), and a phone
+  // shows the time under the height and the effort under the reward (a pending block's network
+  // difficulty under its effort)
+  const pending = type === "pending";
+  const cell = "px-2 sm:px-4 py-3";
+  const head = `${cell} text-left text-xs font-semibold text-gray-400 uppercase tracking-wider`;
+  const notOnPhone = "hidden sm:table-cell";
+  const effortCol = pending ? "" : notOnPhone;
+
   return (
     <div className="overflow-x-auto">
       <table className="w-full">
         <thead>
           <tr className="border-b border-gray-700">
-            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-              {t("blocks.height")}
-            </th>
-            {type !== "pending" && (
-              <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                {t("blocks.hash")}
-              </th>
-            )}
-            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-              {t("blocks.time")}
-            </th>
-            {type === "pending" && (
-              <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                {t("stats.networkDifficulty")}
-              </th>
-            )}
-            <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-              {t("blocks.effort")}
-            </th>
-            {type !== "pending" && (
-              <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
-                {t("blocks.reward")}
-              </th>
-            )}
+            <th className={head}>{t("blocks.height")}</th>
+            {!pending && <th className={`hidden lg:table-cell ${head}`}>{t("blocks.hash")}</th>}
+            <th className={`${notOnPhone} ${head}`}>{t("blocks.time")}</th>
+            {pending && <th className={`${notOnPhone} ${head}`}>{t("stats.networkDifficulty")}</th>}
+            <th className={`${effortCol} ${head}`}>{t("blocks.effort")}</th>
+            {!pending && <th className={head}>{t("blocks.reward")}</th>}
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-700/50">
@@ -139,74 +141,91 @@ export default function BlocksTable({ blocks, type }: BlocksTableProps) {
               key={`${block.height}-${block.hash || block.timestamp}`}
               className={`hover:bg-gray-700/30 transition-colors ${index % 2 === 0 ? "bg-gray-800/30" : "bg-gray-800/10"}`}
             >
-              <td className="px-4 py-3">
+              <td className={cell}>
                 {poolConfig.links.explorer ? (
                   <a
                     href={`${poolConfig.links.explorer}/block/${block.height}`}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 text-blue-400 hover:text-blue-300 transition-colors font-mono"
+                    className="inline-flex items-center gap-2 text-blue-400 hover:text-blue-300 transition-colors font-mono text-sm sm:text-base"
                   >
                     <CubeIcon className="w-4 h-4" />
                     {block.height.toLocaleString()}
                   </a>
                 ) : (
-                  <span className="inline-flex items-center gap-2 font-mono">
+                  <span className="inline-flex items-center gap-2 font-mono text-sm sm:text-base">
                     <CubeIcon className="w-4 h-4 text-gray-400" />
                     {block.height.toLocaleString()}
                   </span>
                 )}
+                <div className="sm:hidden mt-1 text-xs text-gray-400">
+                  <TimeAgo timestamp={block.timestamp} agoOnly />
+                </div>
               </td>
-              {type !== "pending" && (
-                <td className="px-4 py-3">
+              {!pending && (
+                <td className={`hidden lg:table-cell ${cell}`}>
                   {block.orphan ? (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-sm font-medium bg-red-900/30 text-red-300 border border-red-700/50">
-                      <ExclamationTriangleIcon className="w-4 h-4" />
-                      {t("blocks.orphan")}
-                    </span>
+                    <OrphanBadge />
                   ) : poolConfig.links.explorer ? (
                     <a
                       href={`${poolConfig.links.explorer}/block/${block.hash}`}
                       className="font-mono text-sm text-gray-400 hover:text-gray-200 transition-colors"
                       target="_blank"
                       rel="noopener noreferrer"
+                      title={block.hash}
                     >
-                      <span className="hidden lg:inline">{block.hash}</span>
-                      <span className="lg:hidden">
+                      <span className="hidden xl:inline">{block.hash}</span>
+                      <span className="xl:hidden">
                         {block.hash.slice(0, 16)}...{block.hash.slice(-8)}
                       </span>
                     </a>
                   ) : (
-                    <span className="font-mono text-sm text-gray-400">
-                      <span className="hidden lg:inline">{block.hash}</span>
-                      <span className="lg:hidden">
+                    <span className="font-mono text-sm text-gray-400" title={block.hash}>
+                      <span className="hidden xl:inline">{block.hash}</span>
+                      <span className="xl:hidden">
                         {block.hash.slice(0, 16)}...{block.hash.slice(-8)}
                       </span>
                     </span>
                   )}
                 </td>
               )}
-              <td className="px-4 py-3 text-gray-300">
+              <td className={`${notOnPhone} ${cell} text-gray-300`}>
                 <TimeAgo timestamp={block.timestamp} />
               </td>
-              {type === "pending" && (
-                <td className="px-4 py-3 text-gray-300 font-mono text-sm">
+              {pending && (
+                <td className={`${notOnPhone} ${cell} text-gray-300 font-mono text-sm`}>
                   {formatDifficulty(block.difficulty ?? 0)}
                 </td>
               )}
-              <td className="px-4 py-3">
+              <td className={`${effortCol} ${cell}`}>
                 {block.orphan ? null : (
                   <VarianceBadge shares={block.shares} difficulty={block.difficulty} />
                 )}
+                {pending && (
+                  <div className="sm:hidden mt-1 text-xs text-gray-400">
+                    {t("stats.networkDifficulty")}:{" "}
+                    <span className="font-mono">{formatDifficulty(block.difficulty ?? 0)}</span>
+                  </div>
+                )}
               </td>
-              {type !== "pending" && (
-                <td className="px-4 py-3">
+              {!pending && (
+                <td className={cell}>
+                  {block.orphan && (
+                    <span className="lg:hidden">
+                      <OrphanBadge />
+                    </span>
+                  )}
                   <RewardBadge
                     reward={block.reward}
                     height={block.height}
                     uncle={block.uncle}
                     orphan={block.orphan}
                   />
+                  {!block.orphan && (
+                    <div className="sm:hidden mt-1">
+                      <VarianceBadge shares={block.shares} difficulty={block.difficulty} />
+                    </div>
+                  )}
                 </td>
               )}
             </tr>

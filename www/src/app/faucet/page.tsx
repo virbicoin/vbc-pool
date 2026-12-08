@@ -446,7 +446,7 @@ export default function FaucetPage() {
                     value={address}
                     onChange={(e) => handleAddressChange(e.target.value)}
                     placeholder="0x..."
-                    className={`flex-1 px-4 py-3 bg-gray-900 border rounded-lg text-gray-100 font-mono text-sm focus:outline-none focus:ring-2 ${
+                    className={`flex-1 min-w-0 px-4 py-3 bg-gray-900 border rounded-lg text-gray-100 font-mono text-sm focus:outline-none focus:ring-2 ${
                       addressError
                         ? "border-red-500 focus:ring-red-500"
                         : "border-gray-700 focus:ring-green-500"

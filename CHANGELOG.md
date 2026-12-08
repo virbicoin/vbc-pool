@@ -78,6 +78,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `eth_submitWork` answer without a result is an error instead of a stop
 - `proxy/submit_test.go`: a share before any work, over stratum and HTTP; a block after a move to another upstream; a node that answers only the third attempt; a node that turns the block down or never answers (all four failed before this fix)
 
+#### Website: Port Difficulties on the Help Page, and No Sideways Scrolling - December 9, 2026
+
+- The help page's ports section is titled "Difficulty by Port" (it was "Static Difficulty Ports") and says under the list that the pool does not adjust a port's difficulty, and that while the network's difficulty is below a port's, the port counts shares at the network's difficulty, as the proxy does since the fix below. The answer about the ports in the FAQ says the same
+- The unused texts `help.difficulty` and `help.difficultyDesc`, which said that the pool adjusts the difficulty and that `address.worker_name+diff` sets it, are removed: vbc-pool does neither
+- **No page or table scrolls sideways any more, from a 320-pixel phone up** (checked on every page in the three languages at widths from 320 to 1280 pixels):
+  - Help: the miners' command lines and the server's address wrap. They made the page scroll sideways at 390 pixels and below, and the command boxes scrolled sideways up to tablet widths
+  - Footer, on every page: a phone shows the pool's address shortened, with the whole address in its tooltip. The whole address made every page scroll sideways at 320 pixels
+  - Header, on every page: the menu bar is shown from 1280 pixels, and the menu button below that. At 1024 pixels the menu bar's English labels made every page scroll sideways
+  - Blocks: the hash column is shown from 1024 pixels (whole from 1280), and a phone shows a block's time under its height and its effort under its reward (a pending block's network difficulty under its effort); an orphan is marked in the reward's place while the hash column is not shown. The table scrolled sideways at 1024 pixels and below, and the pending blocks' table on a phone. The three tabs above the table fit a phone, without their icons and counts (the cards above show the counts); the last tab was cut off
+  - Miners, payments, and an account's workers and payments: a phone leaves out the columns it can do without and shows their values under the others (a miner's status and last share, a payment's time, a worker's last share; an offline worker says so under its hashrate, and a worker's average is left out), and shows addresses, transactions and payment amounts shortened, with the whole value in a tooltip. The miners', payments' and workers' tables scrolled sideways at 390 pixels and below
+  - Faucet: the address box no longer pushes the wallet button off a 320-pixel screen
+  - Calculator: the live coin price is filled in with six significant digits. Its whole value, such as 0.000806363061706556, was cut off in the box at tablet widths
+- An account's payments table had its headings in English in every language; they follow the chosen language now
+
 #### Mining Ports: Blocks Are No Longer Lost on a Port Above the Network's Difficulty - December 9, 2026
 
 - **While the network's difficulty is below a port's, the port gives its miners the block's share target, and checks and credits their shares at the block's difficulty.** Before, it gave the port's own target. A miner sends only the solutions that meet the target it is given, so every block solution between the two difficulties was kept back: at a network difficulty of about 17 billion, a port at 44 billion lost about 6 blocks in 10 and one at 99 billion about 8 in 10

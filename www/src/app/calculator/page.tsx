@@ -403,12 +403,13 @@ export default function CalculatorPage() {
     };
   }, []);
 
-  // When currency or USD price changes, convert the price display
+  // When currency or USD price changes, convert the price display. Six significant digits: the whole
+  // number (such as 0.000806363061706556) did not fit the box, and the rest changes no estimate
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (coinPriceUSD > 0) {
       const rate = exchangeRates[currency] || 1;
-      setCoinPrice((coinPriceUSD * rate).toString());
+      setCoinPrice(String(Number((coinPriceUSD * rate).toPrecision(6))));
     }
   }, [currency, exchangeRates, coinPriceUSD]);
   /* eslint-enable react-hooks/set-state-in-effect */

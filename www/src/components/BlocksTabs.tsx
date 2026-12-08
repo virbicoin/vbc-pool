@@ -45,9 +45,11 @@ export default function BlocksTabs() {
     },
   ];
 
+  // A phone shows the three tabs side by side without their icons and counts (the counts are in the
+  // cards above), as they would not fit the screen and the last one was cut off
   const getTabClasses = (tab: (typeof tabs)[0]) => {
     const baseClasses =
-      "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 transition-colors";
+      "flex flex-1 sm:flex-none items-center justify-center gap-2 px-3 sm:px-4 py-3 text-sm font-medium whitespace-nowrap border-b-2 transition-colors";
 
     if (tab.isActive) {
       switch (tab.activeColor) {
@@ -87,11 +89,11 @@ export default function BlocksTabs() {
         const Icon = tab.icon;
         return (
           <Link key={tab.href} href={tab.href} className={getTabClasses(tab)}>
-            <Icon className="w-4 h-4" />
+            <Icon className="hidden sm:block w-4 h-4" />
             <span>{tab.label}</span>
             {tab.count > 0 && (
               <span
-                className={`ml-1 px-2 py-0.5 text-xs font-semibold rounded-full ${getBadgeClasses(tab)}`}
+                className={`hidden sm:inline ml-1 px-2 py-0.5 text-xs font-semibold rounded-full ${getBadgeClasses(tab)}`}
               >
                 {tab.count.toLocaleString()}
               </span>

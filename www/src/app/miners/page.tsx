@@ -116,72 +116,85 @@ export default function MinersPage() {
             </div>
           ) : sortedMiners.length > 0 ? (
             <div className="overflow-x-auto">
+              {/* A phone shows the address shortened (the whole one is in the tooltip), the status
+                  under it and the last share under the hashrate, so that the table fits the screen */}
               <table className="w-full">
                 <thead>
                   <tr className="border-b border-gray-700">
-                    <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
+                    <th className="hidden sm:table-cell px-2 sm:px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
                       <span className="flex items-center gap-2">
                         <span>#</span>
                       </span>
                     </th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
+                    <th className="px-2 sm:px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
                       {t("miners.address")}
                     </th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
+                    <th className="hidden sm:table-cell px-2 sm:px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
                       {t("worker.status")}
                     </th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
+                    <th className="px-2 sm:px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
                       {t("worker.hashrate")}
                     </th>
-                    <th className="px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
+                    <th className="hidden sm:table-cell px-2 sm:px-4 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">
                       {t("worker.lastSeen")}
                     </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-700/50">
-                  {sortedMiners.map((miner, index) => (
-                    <tr
-                      key={miner.miner}
-                      className={`hover:bg-gray-700/30 transition-colors ${index % 2 === 0 ? "bg-gray-800/30" : "bg-gray-800/10"} ${miner.offline ? "opacity-60" : ""}`}
-                    >
-                      <td className="px-4 py-3 text-gray-500 text-sm">{index + 1}</td>
-                      <td className="px-4 py-3">
-                        <Link
-                          href={`/account/${miner.miner}`}
-                          className="inline-flex items-center gap-2 font-mono text-sm text-blue-400 hover:text-blue-300 transition-colors"
-                        >
-                          <UserIcon className="w-4 h-4" />
-                          <span className="hidden lg:inline">{miner.miner}</span>
-                          <span className="lg:hidden">
-                            {miner.miner.slice(0, 10)}...{miner.miner.slice(-8)}
+                  {sortedMiners.map((miner, index) => {
+                    const status = miner.offline ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-900/30 text-red-300 border border-red-700/50">
+                        <SignalSlashIcon className="w-3 h-3" />
+                        {t("common.offline")}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-green-900/30 text-green-300 border border-green-700/50">
+                        <SignalIcon className="w-3 h-3" />
+                        {t("common.online")}
+                      </span>
+                    );
+                    return (
+                      <tr
+                        key={miner.miner}
+                        className={`hover:bg-gray-700/30 transition-colors ${index % 2 === 0 ? "bg-gray-800/30" : "bg-gray-800/10"} ${miner.offline ? "opacity-60" : ""}`}
+                      >
+                        <td className="hidden sm:table-cell px-2 sm:px-4 py-3 text-gray-500 text-sm">
+                          {index + 1}
+                        </td>
+                        <td className="px-2 sm:px-4 py-3">
+                          <Link
+                            href={`/account/${miner.miner}`}
+                            title={miner.miner}
+                            className="inline-flex items-center gap-2 font-mono text-sm text-blue-400 hover:text-blue-300 transition-colors"
+                          >
+                            <UserIcon className="w-4 h-4" />
+                            <span className="hidden lg:inline">{miner.miner}</span>
+                            <span className="hidden sm:inline lg:hidden">
+                              {miner.miner.slice(0, 10)}...{miner.miner.slice(-8)}
+                            </span>
+                            <span className="sm:hidden">
+                              {miner.miner.slice(0, 6)}...{miner.miner.slice(-4)}
+                            </span>
+                          </Link>
+                          <div className="sm:hidden mt-1">{status}</div>
+                        </td>
+                        <td className="hidden sm:table-cell px-2 sm:px-4 py-3">{status}</td>
+                        <td className="px-2 sm:px-4 py-3">
+                          <span
+                            className={`font-mono text-sm ${miner.hr > 0 ? "text-green-400" : "text-gray-500"}`}
+                          >
+                            {formatHashrate(miner.hr)}
                           </span>
-                        </Link>
-                      </td>
-                      <td className="px-4 py-3">
-                        {miner.offline ? (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-900/30 text-red-300 border border-red-700/50">
-                            <SignalSlashIcon className="w-3 h-3" />
-                            {t("common.offline")}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-green-900/30 text-green-300 border border-green-700/50">
-                            <SignalIcon className="w-3 h-3" />
-                            {t("common.online")}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`font-mono text-sm ${miner.hr > 0 ? "text-green-400" : "text-gray-500"}`}
-                        >
-                          {formatHashrate(miner.hr)}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-gray-300 text-sm">
-                        <TimeAgo timestamp={miner.lastBeat} />
-                      </td>
-                    </tr>
-                  ))}
+                          <div className="sm:hidden mt-1 text-xs text-gray-400">
+                            <TimeAgo timestamp={miner.lastBeat} agoOnly />
+                          </div>
+                        </td>
+                        <td className="hidden sm:table-cell px-2 sm:px-4 py-3 text-gray-300 text-sm">
+                          <TimeAgo timestamp={miner.lastBeat} />
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

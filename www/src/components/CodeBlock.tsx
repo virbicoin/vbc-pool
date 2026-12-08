@@ -41,7 +41,7 @@ export default function CodeBlock({
   const textToCopy = copyText || (typeof children === "string" ? children : "");
   return (
     <div className="relative">
-      <pre className="bg-gray-900 rounded-lg p-4 pr-12 border border-gray-700 text-gray-300 overflow-x-auto text-sm">
+      <pre className="bg-gray-900 rounded-lg p-4 pr-12 border border-gray-700 text-gray-300 whitespace-pre-wrap wrap-anywhere text-sm">
         <code>{children}</code>
       </pre>
       {textToCopy && <CopyButton text={textToCopy} />}

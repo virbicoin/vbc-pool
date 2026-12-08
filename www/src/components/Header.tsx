@@ -45,8 +45,8 @@ export default function Header() {
           </span>
         </Link>
 
-        {/* Desktop Navigation */}
-        <ul className="hidden lg:flex items-center space-x-4">
+        {/* Desktop Navigation, from 1280 pixels: at 1024 its English labels are wider than the screen */}
+        <ul className="hidden xl:flex items-center space-x-4">
           <li>
             <HeaderStats />
           </li>
@@ -94,7 +94,7 @@ export default function Header() {
         </ul>
 
         {/* Mobile Menu Button */}
-        <div className="flex items-center gap-2 lg:hidden">
+        <div className="flex items-center gap-2 xl:hidden">
           <LanguageSwitcher />
           <BlockNotification />
           <button
@@ -108,7 +108,7 @@ export default function Header() {
 
       {/* Mobile Menu */}
       {mobileMenuOpen && (
-        <div className="lg:hidden bg-gray-900 border-t border-gray-800 px-4 py-3">
+        <div className="xl:hidden bg-gray-900 border-t border-gray-800 px-4 py-3">
           <ul className="space-y-2">
             <li>
               <Link

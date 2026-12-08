@@ -126,7 +126,7 @@ export default function HelpPage() {
               <div className="grid grid-cols-1 gap-2">
                 <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
                   <span className="text-gray-500 text-sm min-w-[80px]">{t("help.server")}:</span>
-                  <code className="text-green-400 font-mono">
+                  <code className="text-green-400 font-mono wrap-anywhere">
                     stratum+tcp://{poolConfig.stratum.host}:{poolConfig.stratum.port}
                   </code>
                 </div>
@@ -431,6 +431,7 @@ export default function HelpPage() {
                     </span>
                   </div>
                 </div>
+                <p className="text-gray-500 text-xs mt-3">{t("help.portDifficultyCap")}</p>
               </div>
 
               <div>

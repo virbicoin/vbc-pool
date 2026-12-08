@@ -11,6 +11,17 @@ export default function Footer() {
   const startYear = poolConfig.company.startYear;
   const yearDisplay = startYear === currentYear ? currentYear : `${startYear}-${currentYear}`;
   const companyName = poolConfig.company.name || getLocalizedValue(poolConfig.pool.name, locale);
+  // A phone shows the pool's address shortened (the whole address is in the tooltip), as the whole
+  // one is wider than the screen and would make the page scroll sideways
+  const poolAddress = poolConfig.pool.address || "";
+  const poolAddressText = (
+    <>
+      <span className="sm:hidden">
+        {poolAddress.slice(0, 10)}...{poolAddress.slice(-8)}
+      </span>
+      <span className="hidden sm:inline">{poolAddress}</span>
+    </>
+  );
 
   // Get GitHub repo name from URL
   const getGithubRepoName = (url: string) => {
@@ -51,12 +62,15 @@ export default function Footer() {
                     href={`${poolConfig.links.explorer}/address/${poolConfig.pool.address}`}
                     target="_blank"
                     rel="noopener noreferrer"
+                    title={poolConfig.pool.address}
                     className="font-mono hover:text-cyan-300 transition-colors underline"
                   >
-                    {poolConfig.pool.address}
+                    {poolAddressText}
                   </a>
                 ) : (
-                  <span className="font-mono">{poolConfig.pool.address}</span>
+                  <span className="font-mono" title={poolConfig.pool.address}>
+                    {poolAddressText}
+                  </span>
                 )}
               </span>
             </>
