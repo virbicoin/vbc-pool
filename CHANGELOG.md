@@ -69,6 +69,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### Stratum: The Connection Is Closed When a Miner Hangs Up or Floods - December 9, 2026
+
+- **The proxy now closes a stratum connection on every way a miner's turn ends**: it hangs up, sends a line longer than 1024 bytes, sends a request that is not JSON, breaks the protocol or times out. Before, it closed the connection only on the last three
+  - When the miner hung up, the proxy's side stayed open (CLOSE-WAIT) until Go's garbage collector closed it. Health checks that connect and hang up every few seconds left such sockets behind on the pool hosts
+  - A line that was too long stopped the reading but kept the connection open and the session in the list, so the proxy went on sending that client new jobs
+- `proxy/stratum_test.go`: after a login, a hang-up, a line that is too long and a request that is not JSON each end with the proxy closing the connection and dropping the session (the first two failed before this fix)
+
 #### API: Proxies That Stopped Writing Their State Drop Out - December 9, 2026
 
 - **`/api/stats` no longer lists a proxy that has not written its state for 10 minutes** (it writes it every few seconds). The state of an instance that was stopped or renamed stayed in Redis for ever, and the website shows the height and difficulty of whichever node comes first in the list, so it could show a stale height. `storage/redis_test.go` covers it

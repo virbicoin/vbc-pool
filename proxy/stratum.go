@@ -57,16 +57,20 @@ func (s *ProxyServer) serveTCP(server *net.TCPListener, p *port) {
 
 		accept <- n
 		go func(cs *Session) {
-			err = s.handleTCPClient(cs)
-			if err != nil {
-				s.removeSession(cs)
-				conn.Close()
-			}
-			<-accept
+			defer func() { <-accept }()
+			// However the client's turn ended (it hung up, flooded, broke the protocol or timed
+			// out), its session ends and the connection is closed here. A hang-up and a flood
+			// used to keep the connection open until the garbage collector closed it, and a
+			// flood also kept the session, which went on getting new jobs.
+			_ = s.handleTCPClient(cs)
+			s.removeSession(cs)
+			cs.conn.Close()
 		}(cs)
 	}
 }
 
+// handleTCPClient answers the client's requests until it hangs up, floods, breaks the protocol or
+// times out. The caller then drops the session and closes the connection.
 func (s *ProxyServer) handleTCPClient(cs *Session) error {
 	cs.enc = json.NewEncoder(cs.conn)
 	connbuff := bufio.NewReaderSize(cs.conn, MaxReqSize)
@@ -77,11 +81,10 @@ func (s *ProxyServer) handleTCPClient(cs *Session) error {
 		if isPrefix {
 			log.Printf("Socket flood detected from %s", cs.ip)
 			s.policy.BanClient(cs.ip)
-			return err
+			return errors.New("socket flood")
 		} else if err == io.EOF {
 			log.Printf("Client %s disconnected", cs.ip)
-			s.removeSession(cs)
-			break
+			return nil
 		} else if err != nil {
 			log.Printf("Error reading from socket: %v", err)
 			return err
@@ -102,7 +105,6 @@ func (s *ProxyServer) handleTCPClient(cs *Session) error {
 			}
 		}
 	}
-	return nil
 }
 
 func (cs *Session) handleTCPMessage(s *ProxyServer, req *StratumReq) error {
