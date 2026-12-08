@@ -107,6 +107,10 @@ func NewRedisClient(cfg *Config, prefix string) *RedisClient {
 		ReadTimeout:  -1,
 		WriteTimeout: -1,
 		Protocol:     2,
+		// One dial per new connection, also as redis.v3 did. go-redis tries five times by
+		// default, each attempt up to the 5-second DialTimeout, so with a Redis host that does
+		// not answer at all every command waited 25 seconds instead of 5 before it failed.
+		DialerRetries: 1,
 	}
 	if cfg.Sentinel != nil {
 		return &RedisClient{client: newFailoverClient(cfg.Sentinel, opt), prefix: prefix}
@@ -172,6 +176,12 @@ func (r *RedisClient) WriteNodeState(id string, height uint64, diff *big.Int) er
 	return err
 }
 
+// nodeStateMaxAge is how long, in seconds, a proxy's state counts after its last write (a proxy
+// writes it every stateUpdateInterval, a few seconds). The state of an instance that stopped or was
+// renamed stays in the hash, and the website reads the height of whichever node comes first.
+const nodeStateMaxAge = 10 * 60
+
+// GetNodeStates gives the state of every proxy that wrote it in the last nodeStateMaxAge.
 func (r *RedisClient) GetNodeStates() ([]map[string]interface{}, error) {
 	cmd := r.client.HGetAll(ctx, r.formatKey("nodes"))
 	if cmd.Err() != nil {
@@ -188,11 +198,14 @@ func (r *RedisClient) GetNodeStates() ([]map[string]interface{}, error) {
 			m[parts[0]] = node
 		}
 	}
-	v := make([]map[string]interface{}, len(m))
-	i := 0
-	for _, value := range m {
-		v[i] = value
-		i++
+	now := util.MakeTimestamp() / 1000
+	v := make([]map[string]interface{}, 0, len(m))
+	for _, node := range m {
+		beat, _ := node["lastBeat"].(string)
+		if at, err := strconv.ParseInt(beat, 10, 64); err != nil || now-at > nodeStateMaxAge {
+			continue
+		}
+		v = append(v, node)
 	}
 	return v, nil
 }

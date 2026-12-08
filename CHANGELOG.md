@@ -54,11 +54,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Tests against a real Redis now cover the storage code (93 % of it: shares, found blocks, credits, payouts, statistics) and the faucet's counters. They were written and passed against redis.v3 first; their checks are unchanged
   - Three settings keep how redis.v3 talked to Redis. A command is sent once: go-redis would send it again after a lost reply, and a transaction that had already run would count a share, a credit or a payment twice. A command waits for its reply however long it takes: go-redis would give up after 5 seconds, and a block write that gave up after its transaction ran would leave the found block credited to nobody. The protocol stays RESP2
   - When every connection is busy, a command now waits up to 30 seconds for one, where redis.v3 gave up after 1 second. `poolSize` 0 now means 10 connections per CPU (it was 10)
+  - A new connection is dialed once, as redis.v3 did (December 9). go-redis tries five times by default, each attempt up to the 5-second dial timeout, so with a Redis host that does not answer at all every command waited 25 seconds instead of 5 before it failed (measured; a refused connection fails at once either way)
   - The keys and values in Redis are unchanged, so a running Redis needs nothing done
 - Building needs Go 1.26 (`go.mod` now says `go 1.26.0`; CI and the Dockerfile already used 1.26)
 - redis.v3's own dependencies are gone from `go.mod`: `garyburd/redigo`, `onsi/ginkgo`, `onsi/gomega` and `bsm/ratelimit`
 
 ### Fixed
+
+#### API: Proxies That Stopped Writing Their State Drop Out - December 9, 2026
+
+- **`/api/stats` no longer lists a proxy that has not written its state for 10 minutes** (it writes it every few seconds). The state of an instance that was stopped or renamed stayed in Redis for ever, and the website shows the height and difficulty of whichever node comes first in the list, so it could show a stale height. `storage/redis_test.go` covers it
 
 #### Payouts: A Failed Read of the Pool Balance Ends the Round Instead of Halting - December 8, 2026
 

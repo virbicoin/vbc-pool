@@ -60,13 +60,14 @@ func newFailoverClient(s *SentinelConfig, opt *redis.Options) *redis.Client {
 		SentinelPassword: s.Password,
 		Dialer:           sentinelDialer(s.AddressMap),
 
-		Password:     opt.Password,
-		DB:           opt.DB,
-		PoolSize:     opt.PoolSize,
-		MaxRetries:   opt.MaxRetries,
-		ReadTimeout:  opt.ReadTimeout,
-		WriteTimeout: opt.WriteTimeout,
-		Protocol:     opt.Protocol,
+		Password:      opt.Password,
+		DB:            opt.DB,
+		PoolSize:      opt.PoolSize,
+		MaxRetries:    opt.MaxRetries,
+		ReadTimeout:   opt.ReadTimeout,
+		WriteTimeout:  opt.WriteTimeout,
+		Protocol:      opt.Protocol,
+		DialerRetries: opt.DialerRetries,
 	})
 }
 

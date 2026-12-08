@@ -839,3 +839,39 @@ func reset() {
 		r.client.Del(ctx, k)
 	}
 }
+
+// A proxy that stopped writing its state (stopped, or renamed when its config changed) is left out
+// after nodeStateMaxAge: the website reads the height of whichever node comes first.
+func TestGetNodeStatesLeavesOutSilentProxies(t *testing.T) {
+	reset()
+	defer reset()
+	if err := r.WriteNodeState("live", 100, big.NewInt(5)); err != nil {
+		t.Fatal(err)
+	}
+	silent := strconv.FormatInt(time.Now().Unix()-nodeStateMaxAge-60, 10)
+	r.client.HSet(ctx, r.formatKey("nodes"), "gone:name", "gone", "gone:height", "90", "gone:difficulty", "5", "gone:lastBeat", silent)
+	r.client.HSet(ctx, r.formatKey("nodes"), "broken:name", "broken", "broken:height", "90")
+
+	nodes, err := r.GetNodeStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0]["name"] != "live" || nodes[0]["height"] != "100" {
+		t.Fatalf("nodes %v, want only the one that wrote its state now", nodes)
+	}
+}
+
+// A new connection is dialed once, as redis.v3 did: a Redis host that does not answer at all costs
+// a command one DialTimeout (5 seconds) rather than five of them.
+func TestRedisIsDialedOncePerConnection(t *testing.T) {
+	clients := map[string]*RedisClient{
+		"endpoint": NewRedisClient(&Config{Endpoint: "127.0.0.1:6379"}, "dialtest"),
+		"sentinel": NewRedisClient(&Config{Sentinel: &SentinelConfig{Name: "dialtest", Nodes: []string{"127.0.0.1:26379"}}}, "dialtest"),
+	}
+	for name, c := range clients {
+		if got := c.client.Options().DialerRetries; got != 1 {
+			t.Errorf("%s: %d dial attempts, want 1", name, got)
+		}
+		c.client.Close()
+	}
+}
