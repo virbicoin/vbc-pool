@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - It reported through New Relic's Plugins platform, which New Relic shut down in 2021, so it could no longer send anything
   - It was off unless `newrelicEnabled` was true. Old config files that still carry the four keys load as before (unknown keys are ignored)
 
+#### Unused Redis Settings - December 8, 2026
+
+- Removed the `sentinelAddrs`, `masterName`, `sentinelPassword` and `username` keys of the `redis` section
+  - Nothing read them: the pool has always connected to `endpoint` alone, and a Sentinel setup or an ACL user set there was silently ignored. The comment that promised a Sentinel failover client was wrong
+  - Old config files that still carry them load as before (unknown keys are ignored)
+
 ### Changed
 
 #### Redis Client: go-redis v9 - December 8, 2026

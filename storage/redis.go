@@ -23,21 +23,11 @@ type Config struct {
 	Password string `json:"password"`
 	Database int64  `json:"database"`
 	PoolSize int    `json:"poolSize"`
-
-	// Sentinel support (optional). If SentinelAddrs is non-empty, the client
-	// will connect using redis.FailoverClient instead of a single-node
-	// redis.Client. MasterName must match the name used in sentinel.conf
-	// "sentinel monitor <masterName> host port quorum".
-	SentinelAddrs    []string `json:"sentinelAddrs"`
-	MasterName       string   `json:"masterName"`
-	SentinelPassword string   `json:"sentinelPassword"` // Add Sentinel password support
-	Username         string   `json:"username"`         // Add username for Redis 6.0+ ACL
 }
 
 type RedisClient struct {
-	client         *redis.Client
-	prefix         string
-	actualPassword string // Track the actual working password
+	client *redis.Client
+	prefix string
 }
 
 type BlockData struct {

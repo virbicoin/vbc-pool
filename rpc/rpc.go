@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	
+
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/virbicoin/vbc-pool/util"
 )
