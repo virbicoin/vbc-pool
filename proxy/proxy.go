@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"strings"
@@ -39,11 +40,31 @@ type ProxyServer struct {
 // port is a mining port as the proxy serves it.
 type port struct {
 	Port
-	target string // the share target its miners get with every job, from the difficulty
+	target string // the share target of its difficulty
 }
 
 func newPort(p Port) *port {
 	return &port{Port: p, target: util.GetTargetHex(p.Difficulty)}
+}
+
+// shareDifficulty is the difficulty a share must meet on the port, for work whose block has the
+// difficulty blockDiff: the port's, or the block's when that is lower. A miner sends only the
+// solutions that meet the share target it was given, so a share target above the block's would
+// keep back every block solution between the two: at three times the block's difficulty, two
+// blocks in three.
+func (p *port) shareDifficulty(blockDiff *big.Int) int64 {
+	if blockDiff != nil && blockDiff.Sign() > 0 && blockDiff.IsInt64() && blockDiff.Int64() < p.Difficulty {
+		return blockDiff.Int64()
+	}
+	return p.Difficulty
+}
+
+// jobTarget is the share target that goes with the work of t on the port.
+func (p *port) jobTarget(t *BlockTemplate) string {
+	if d := p.shareDifficulty(t.headers[t.Header].diff); d < p.Difficulty {
+		return util.GetTargetHex(d)
+	}
+	return p.target
 }
 
 type Session struct {

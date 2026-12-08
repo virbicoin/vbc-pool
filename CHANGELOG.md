@@ -69,6 +69,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### Mining Ports: Blocks Are No Longer Lost on a Port Above the Network's Difficulty - December 9, 2026
+
+- **While the network's difficulty is below a port's, the port gives its miners the block's share target, and checks and credits their shares at the block's difficulty.** Before, it gave the port's own target. A miner sends only the solutions that meet the target it is given, so every block solution between the two difficulties was kept back: at a network difficulty of about 17 billion, a port at 44 billion lost about 6 blocks in 10 and one at 99 billion about 8 in 10
+  - The difficulty is set for each piece of work: the port's, or the block's when that is lower (from the target `eth_getWork` gives). A port below the network's difficulty works as before
+  - It applies to the work's target over stratum and HTTP, new jobs, the difficulty `eth_getBlockByNumber` gives, the share check, and the difficulty a share or block is credited with
+- `proxy/ports_test.go`: on a port above the block's difficulty, the work over stratum and HTTP, a new job and `eth_getBlockByNumber` give the block's target and difficulty, and the block's solution goes to the node and is credited at the block's difficulty (both failed before this fix); a port below keeps its own
+
 #### Stratum: The Connection Is Closed When a Miner Hangs Up or Floods - December 9, 2026
 
 - **The proxy now closes a stratum connection on every way a miner's turn ends**: it hangs up, sends a line longer than 1024 bytes, sends a request that is not JSON, breaks the protocol or times out. Before, it closed the connection only on the last three

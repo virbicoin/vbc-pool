@@ -40,6 +40,8 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result = map[string]interface{}{"number": "0x10", "difficulty": "0x3e8", "transactions": []string{}, "uncles": []string{}}
 	case "eth_blockNumber":
 		result = "0xf"
+	case "eth_submitWork":
+		result = true
 	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"jsonrpc": "2.0", "id": 0, "result": result})
 }

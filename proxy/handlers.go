@@ -38,7 +38,7 @@ func (s *ProxyServer) handleGetWorkRPC(cs *Session) ([]string, *ErrorReply) {
 	if t == nil || len(t.Header) == 0 || s.isSick() {
 		return nil, &ErrorReply{Code: 0, Message: "Work not ready"}
 	}
-	return []string{t.Header, t.Seed, cs.port.target}, nil
+	return []string{t.Header, t.Seed, cs.port.jobTarget(t)}, nil
 }
 
 // Stratum
@@ -69,7 +69,7 @@ func (s *ProxyServer) handleSubmitRPC(cs *Session, login, id string, params []st
 		return false, &ErrorReply{Code: -1, Message: "Malformed PoW result"}
 	}
 	t := s.currentBlockTemplate()
-	exist, validShare := s.processShare(login, id, cs.ip, cs.port.Difficulty, t, params)
+	exist, validShare := s.processShare(login, id, cs.ip, cs.port, t, params)
 	ok := s.policy.ApplySharePolicy(cs.ip, !exist && validShare)
 
 	if exist {
@@ -94,14 +94,14 @@ func (s *ProxyServer) handleSubmitRPC(cs *Session, login, id string, params []st
 }
 
 // handleGetBlockByNumberRPC gives the pending block with the share difficulty of the miner's port
-// in place of the block's.
+// for the current work in place of the block's.
 func (s *ProxyServer) handleGetBlockByNumberRPC(cs *Session) *rpc.GetBlockReplyPart {
 	t := s.currentBlockTemplate()
 	if t == nil || t.GetPendingBlockCache == nil {
 		return nil
 	}
 	reply := *t.GetPendingBlockCache
-	reply.Difficulty = util.ToHex(cs.port.Difficulty)
+	reply.Difficulty = util.ToHex(cs.port.shareDifficulty(t.headers[t.Header].diff))
 	return &reply
 }
 

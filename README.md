@@ -467,6 +467,10 @@ The ports share one connection to the node, one Redis connection pool and one po
 connection limits). Every port gets new work at the same moment, each with its own share target, and
 a share is checked against, and credited with, the difficulty of the port the miner came in on.
 
+While the network's difficulty is below a port's, that port gives the block's share target instead,
+and checks and credits its shares at the block's difficulty. A miner sends only the solutions that
+meet its target, so a target above the block's would keep back every block solution between the two.
+
 `name` is per process. The API leaves out a process that has not written its state for 10 minutes,
 so the state of an instance that was renamed or stopped drops out by itself.
 

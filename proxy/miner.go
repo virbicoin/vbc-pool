@@ -76,9 +76,10 @@ func makeSeedHash(epoch uint64) (sh common.Hash) {
 	return sh
 }
 
-// processShare checks a share against shareDiff, the difficulty of the miner's port, and records it
-// with that difficulty. It gives whether the share was already known, and whether it is valid.
-func (s *ProxyServer) processShare(login, id, ip string, shareDiff int64, t *BlockTemplate, params []string) (bool, bool) {
+// processShare checks a share against the share difficulty of the miner's port p for the work it
+// solves (the port's, or the block's when that is lower), and records it with that difficulty. It
+// gives whether the share was already known, and whether it is valid.
+func (s *ProxyServer) processShare(login, id, ip string, p *port, t *BlockTemplate, params []string) (bool, bool) {
 	nonceHex := params[0]
 	hashNoNonce := params[1]
 	mixDigest := params[2]
@@ -89,6 +90,7 @@ func (s *ProxyServer) processShare(login, id, ip string, shareDiff int64, t *Blo
 		log.Printf("Stale share from %v@%v", login, ip)
 		return false, false
 	}
+	shareDiff := p.shareDifficulty(h.diff)
 
 	share := Block{
 		number:      h.height,

@@ -202,7 +202,7 @@ func (s *ProxyServer) broadcastNewJobs() {
 	// the same work on every port, each with its own share target
 	replies := make(map[*port][]string, len(s.ports))
 	for _, p := range s.ports {
-		replies[p] = []string{t.Header, t.Seed, p.target}
+		replies[p] = []string{t.Header, t.Seed, p.jobTarget(t)}
 	}
 
 	s.sessionsMu.RLock()
