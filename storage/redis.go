@@ -23,6 +23,9 @@ type Config struct {
 	Password string `json:"password"`
 	Database int64  `json:"database"`
 	PoolSize int    `json:"poolSize"`
+	// Sentinel, when set, replaces Endpoint: the pool asks Redis Sentinel
+	// where the master is and follows it through a failover.
+	Sentinel *SentinelConfig `json:"sentinel,omitempty"`
 }
 
 type RedisClient struct {
@@ -85,7 +88,7 @@ type Worker struct {
 }
 
 func NewRedisClient(cfg *Config, prefix string) *RedisClient {
-	client := redis.NewClient(&redis.Options{
+	opt := &redis.Options{
 		Addr:     cfg.Endpoint,
 		Password: cfg.Password,
 		DB:       int(cfg.Database),
@@ -104,8 +107,11 @@ func NewRedisClient(cfg *Config, prefix string) *RedisClient {
 		ReadTimeout:  -1,
 		WriteTimeout: -1,
 		Protocol:     2,
-	})
-	return &RedisClient{client: client, prefix: prefix}
+	}
+	if cfg.Sentinel != nil {
+		return &RedisClient{client: newFailoverClient(cfg.Sentinel, opt), prefix: prefix}
+	}
+	return &RedisClient{client: redis.NewClient(opt), prefix: prefix}
 }
 
 func (r *RedisClient) Client() *redis.Client {

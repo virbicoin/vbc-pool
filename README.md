@@ -198,7 +198,7 @@ We take security seriously. See [docs/SECURITY.md](docs/SECURITY.md) for compreh
 #### Dependency Security
 *   **Frontend (`www`)**: Audited January 10, 2026 - **0 vulnerabilities** found
 *   **Backend (Go)**: Uses standard library and well-maintained packages
-    * Consider upgrading `gopkg.in/redis.v3` to `github.com/go-redis/redis/v9`
+    * The Redis client is `github.com/redis/go-redis/v9` (it replaced `gopkg.in/redis.v3` in December 2026)
 *   Run `npm audit` (frontend) and review Go dependencies regularly
 
 #### Reporting Vulnerabilities
@@ -436,6 +436,43 @@ I recommend this deployment strategy:
 * Mining instance - 1x (it depends, you can run one node for EU, one for US, one for Asia)
 * Unlocker and payouts instance - 1x each (strict!)
 * API instance - 1x
+
+#### Redis with a standby (Sentinel)
+
+Instead of a fixed `endpoint`, the pool can ask [Redis Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/)
+where the master is, and follow it when Sentinel promotes a replica:
+
+```javascript
+  "redis": {
+    "password": "<the master's password>",
+    "database": 0,
+    "poolSize": 10,
+    "sentinel": {
+      // The master's name in the Sentinels' configuration (sentinel monitor <name> ...)
+      "name": "vbc-pool",
+      // The Sentinels to ask
+      "nodes": ["10.0.0.11:26379", "10.0.0.12:26379", "10.0.0.13:26379"],
+      // The Sentinels' own password (their requirepass), if they have one
+      "password": "<the Sentinels' password>",
+      // Optional: a host Sentinel reports -> a host this server can reach
+      "addressMap": { "10.0.0.11": "198.51.100.11", "10.0.0.12": "198.51.100.12" }
+    }
+  },
+```
+
+`endpoint` is ignored when `sentinel` is set. When Sentinel promotes a replica, the pool drops its
+connections to the old master and opens new ones to the new master; a command that was under way
+fails once (nothing is sent twice), as it would if Redis restarted. `addressMap` is for Redis hosts
+that replicate over a private network: Sentinel reports their private addresses, and a pool host
+elsewhere maps them to addresses it can reach. Hosts that are not in the map are dialed as reported.
+Run three Sentinels on separate hosts with a quorum of 2, so that one host going down still leaves
+two to agree on the failover.
+
+The pool can be given a Redis password before the servers have one: with Redis 6 or later it logs
+in with `HELLO 2 AUTH default <password>`, which a server without a password accepts as well. Give
+the password to the pool and restart it, then set it on the servers (`CONFIG SET requirepass ...`,
+then `CONFIG REWRITE`); connections that are already open stay logged in. A replica needs
+`masteruser default` and `masterauth` before its master gets the password.
 
 ### Notes
 

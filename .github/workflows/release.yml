@@ -75,6 +75,14 @@ jobs:
             ${{ runner.os }}-go-${{ env.GO_VERSION }}-
             ${{ runner.os }}-go-
 
+      - name: Install redis-server for the Sentinel tests
+        # As in go.yml: the server binary from redis-tools, without a service.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends redis-tools
+          sudo ln -sf "$(command -v redis-check-rdb)" /usr/local/bin/redis-server
+          redis-server --version
+
       - name: Run tests
         run: make test
 

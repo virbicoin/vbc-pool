@@ -69,6 +69,17 @@ jobs:
       - name: Install dependencies
         run: go mod download
 
+      - name: Install redis-server for the Sentinel tests
+        # The Sentinel tests start their own redis-server and Sentinel
+        # processes. redis-tools ships the server binary as redis-check-rdb;
+        # the redis-server package only adds the link and a service that
+        # would want port 6379 too, which the Redis above uses.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends redis-tools
+          sudo ln -sf "$(command -v redis-check-rdb)" /usr/local/bin/redis-server
+          redis-server --version
+
       - name: Run tests
         env:
           REDIS_URL: redis://localhost:6379

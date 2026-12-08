@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+#### Redis Sentinel - December 8, 2026
+
+- **The pool can follow a Redis master that Sentinel moves.** With a `sentinel` object in the `redis` section (`name`, `nodes`, and optionally `password` and `addressMap`) the pool asks the Sentinels where the master is instead of using `endpoint`. When Sentinel promotes a replica, the pool drops its connections to the old master and opens new ones to the new master. Without `sentinel` nothing changes. See [Redis with a standby (Sentinel)](README.md#redis-with-a-standby-sentinel)
+  - `addressMap` maps the private addresses Sentinel reports to addresses a pool host can reach
+  - The flat `sentinelAddrs`, `masterName` and `sentinelPassword` keys removed below stay ignored, so an old config file that still carries them does not switch to Sentinel
+  - A command is still sent once and still waits for its reply however long it takes. So that a host that went down without closing its connections does not hold them, the connections of the Sentinel mode give up on a peer whose kernel stops answering: TCP keep-alive as go-redis's own dialer sets it, and on Linux a 45-second `TCP_USER_TIMEOUT` for data that is never acknowledged
+  - Tests start their own `redis-server` and Sentinels, with passwords on both, and force a failover. CI installs `redis-server` for them
+
 #### Live Price Feed & Faucet Fix - June 12, 2026
 
 - **VBC Price Auto-Fetch**: Mining calculator now automatically fetches live VBC price
