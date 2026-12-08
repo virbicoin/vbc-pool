@@ -8,7 +8,8 @@ VBC Pool — VirBiCoin (VBC) ネットワーク向けのオープンソースマ
 
 ## 技術スタック
 
-- **バックエンド**: Go 1.25+（`go.mod` は `go 1.25.0` / `toolchain go1.26.4`）
+- **バックエンド**: Go 1.26+（`go.mod` は `go 1.26.0` / `toolchain go1.26.4`）
+- **Redis クライアント**: `github.com/redis/go-redis/v9`（2026-12 に `gopkg.in/redis.v3` から移行。再送なし・応答待ちの時間切れなし・RESP2 を `storage.NewRedisClient` で固定している。理由はそこのコメント）
 - **フロントエンド**: Next.js 16（App Router）, React 19, TypeScript 5
 - **データストア**: Redis
 - **ブロックチェーン接続**: go-virbicoin (Gvbc) JSON-RPC

@@ -1,6 +1,7 @@
 package payouts
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -180,8 +181,8 @@ func testBackend(t *testing.T) *storage.RedisClient {
 		t.Fatalf("Redis is not reachable at %s (start it with `make redis-start`): %v", testRedis, err)
 	}
 	clean := func() {
-		for _, key := range backend.Client().Keys(testPrefix + ":*").Val() {
-			backend.Client().Del(key)
+		for _, key := range backend.Client().Keys(context.Background(), testPrefix+":*").Val() {
+			backend.Client().Del(context.Background(), key)
 		}
 	}
 	clean()
@@ -228,23 +229,23 @@ func runRound(t *testing.T, u *PayoutsProcessor) {
 
 func credit(t *testing.T, backend *storage.RedisClient, login string, shannon int64) {
 	t.Helper()
-	if err := backend.Client().HSet(testPrefix+":miners:"+login, "balance", strconv.FormatInt(shannon, 10)).Err(); err != nil {
+	if err := backend.Client().HSet(context.Background(), testPrefix+":miners:"+login, "balance", strconv.FormatInt(shannon, 10)).Err(); err != nil {
 		t.Fatalf("Failed to credit %s: %v", login, err)
 	}
 }
 
 // account reads a miner's balance, pending and paid amounts, "" for a field that was never written.
 func account(backend *storage.RedisClient, login string) (balance, pending, paid string) {
-	fields := backend.Client().HGetAllMap(testPrefix + ":miners:" + login).Val()
+	fields := backend.Client().HGetAll(context.Background(), testPrefix+":miners:"+login).Val()
 	return fields["balance"], fields["pending"], fields["paid"]
 }
 
 func members(backend *storage.RedisClient, key string) []string {
-	return backend.Client().ZRange(testPrefix+":"+key, 0, -1).Val()
+	return backend.Client().ZRange(context.Background(), testPrefix+":"+key, 0, -1).Val()
 }
 
 func lock(backend *storage.RedisClient) string {
-	return backend.Client().Get(testPrefix + ":payments:lock").Val()
+	return backend.Client().Get(context.Background(), testPrefix+":payments:lock").Val()
 }
 
 func expectAccount(t *testing.T, backend *storage.RedisClient, login, balance, pending, paid string) {

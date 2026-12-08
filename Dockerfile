@@ -1,4 +1,4 @@
-# Build stage (go.mod needs Go 1.25+; CI builds with 1.26)
+# Build stage (go.mod needs Go 1.26+)
 FROM golang:1.26-alpine AS builder
 
 # Install build dependencies

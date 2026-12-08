@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"math/big"
 	"testing"
 
@@ -17,8 +18,9 @@ func faucetBackend(t *testing.T) *storage.RedisClient {
 	if _, err := backend.Check(); err != nil {
 		t.Fatalf("Redis is not reachable at %s (start it with `make redis-start`): %v", testRedis, err)
 	}
+	ctx := context.Background()
 	clean := func() {
-		backend.Client().Del(faucetTotalRequestsKey, faucetTotalSentKey, faucetUniqueAddressesKey)
+		backend.Client().Del(ctx, faucetTotalRequestsKey, faucetTotalSentKey, faucetUniqueAddressesKey)
 	}
 	clean()
 	t.Cleanup(func() {
@@ -54,15 +56,16 @@ func TestFaucetStatsSurviveARestart(t *testing.T) {
 
 func TestFaucetCorrectsANegativeTotal(t *testing.T) {
 	backend := faucetBackend(t)
-	backend.Client().Set(faucetTotalRequestsKey, "3", 0)
-	backend.Client().Set(faucetTotalSentKey, "-5", 0)
+	ctx := context.Background()
+	backend.Client().Set(ctx, faucetTotalRequestsKey, "3", 0)
+	backend.Client().Set(ctx, faucetTotalSentKey, "-5", 0)
 
 	f := NewFaucetServer(&FaucetConfig{Amount: 10}, backend)
 	f.loadStats()
 	if f.totalSent.Cmp(big.NewInt(30)) != 0 {
 		t.Errorf("Total sent = %s, want 30 (3 requests of 10)", f.totalSent)
 	}
-	if v := backend.Client().Get(faucetTotalSentKey).Val(); v != "30" {
+	if v := backend.Client().Get(ctx, faucetTotalSentKey).Val(); v != "30" {
 		t.Errorf("Stored total = %q, want 30", v)
 	}
 }

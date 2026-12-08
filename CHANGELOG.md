@@ -32,6 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - It reported through New Relic's Plugins platform, which New Relic shut down in 2021, so it could no longer send anything
   - It was off unless `newrelicEnabled` was true. Old config files that still carry the four keys load as before (unknown keys are ignored)
 
+### Changed
+
+#### Redis Client: go-redis v9 - December 8, 2026
+
+- **The pool talks to Redis through `github.com/redis/go-redis/v9` (v9.24.1)** instead of `gopkg.in/redis.v3` 3.6.4, last released in 2016
+  - Tests against a real Redis now cover the storage code (93 % of it: shares, found blocks, credits, payouts, statistics) and the faucet's counters. They were written and passed against redis.v3 first; their checks are unchanged
+  - Three settings keep how redis.v3 talked to Redis. A command is sent once: go-redis would send it again after a lost reply, and a transaction that had already run would count a share, a credit or a payment twice. A command waits for its reply however long it takes: go-redis would give up after 5 seconds, and a block write that gave up after its transaction ran would leave the found block credited to nobody. The protocol stays RESP2
+  - When every connection is busy, a command now waits up to 30 seconds for one, where redis.v3 gave up after 1 second. `poolSize` 0 now means 10 connections per CPU (it was 10)
+  - The keys and values in Redis are unchanged, so a running Redis needs nothing done
+- Building needs Go 1.26 (`go.mod` now says `go 1.26.0`; CI and the Dockerfile already used 1.26)
+- redis.v3's own dependencies are gone from `go.mod`: `garyburd/redigo`, `onsi/ginkgo`, `onsi/gomega` and `bsm/ratelimit`
+
 ### Fixed
 
 #### Payouts: A Failed Read of the Pool Balance Ends the Round Instead of Halting - December 8, 2026

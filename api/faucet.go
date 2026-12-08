@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -456,15 +457,16 @@ func (f *FaucetServer) loadStats() {
 		return
 	}
 	client := f.backend.Client()
+	ctx := context.Background()
 
 	// Load total requests
-	totalRequests, err := client.Get(faucetTotalRequestsKey).Int64()
+	totalRequests, err := client.Get(ctx, faucetTotalRequestsKey).Int64()
 	if err == nil {
 		f.totalRequests = totalRequests
 	}
 
 	// Load total sent as string to handle values that exceed int64
-	totalSentStr, err := client.Get(faucetTotalSentKey).Result()
+	totalSentStr, err := client.Get(ctx, faucetTotalSentKey).Result()
 	if err == nil && totalSentStr != "" {
 		sent := new(big.Int)
 		if _, ok := sent.SetString(totalSentStr, 10); ok {
@@ -474,7 +476,7 @@ func (f *FaucetServer) loadStats() {
 				corrected := new(big.Int).Mul(big.NewInt(f.totalRequests), big.NewInt(f.config.Amount))
 				f.totalSent = corrected
 				// Fix the value in Redis
-				client.Set(faucetTotalSentKey, corrected.String(), 0)
+				client.Set(ctx, faucetTotalSentKey, corrected.String(), 0)
 				log.Printf("Faucet: corrected overflowed totalSent from %s to %s", totalSentStr, corrected.String())
 			} else {
 				f.totalSent = sent
@@ -483,7 +485,7 @@ func (f *FaucetServer) loadStats() {
 	}
 
 	// Load unique addresses
-	addresses, err := client.SMembers(faucetUniqueAddressesKey).Result()
+	addresses, err := client.SMembers(ctx, faucetUniqueAddressesKey).Result()
 	if err == nil {
 		f.statsMu.Lock()
 		for _, addr := range addresses {
@@ -502,6 +504,7 @@ func (f *FaucetServer) saveStats(address string) {
 		return
 	}
 	client := f.backend.Client()
+	ctx := context.Background()
 
 	// Use pipeline for efficiency
 	// Store totalSent as string to avoid int64 overflow in Redis
@@ -510,10 +513,10 @@ func (f *FaucetServer) saveStats(address string) {
 	f.statsMu.RUnlock()
 
 	pipe := client.Pipeline()
-	pipe.Incr(faucetTotalRequestsKey)
-	pipe.Set(faucetTotalSentKey, totalSentStr, 0)
-	pipe.SAdd(faucetUniqueAddressesKey, address)
-	_, err := pipe.Exec()
+	pipe.Incr(ctx, faucetTotalRequestsKey)
+	pipe.Set(ctx, faucetTotalSentKey, totalSentStr, 0)
+	pipe.SAdd(ctx, faucetUniqueAddressesKey, address)
+	_, err := pipe.Exec(ctx)
 	if err != nil {
 		log.Printf("Faucet: failed to save stats to Redis: %v", err)
 	}
