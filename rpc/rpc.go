@@ -30,6 +30,7 @@ type GetBlockReply struct {
 	Number       string   `json:"number"`
 	Hash         string   `json:"hash"`
 	Nonce        string   `json:"nonce"`
+	MixHash      string   `json:"mixHash"`
 	Miner        string   `json:"miner"`
 	Difficulty   string   `json:"difficulty"`
 	GasLimit     string   `json:"gasLimit"`
@@ -70,6 +71,8 @@ type Tx struct {
 	Gas      string `json:"gas"`
 	GasPrice string `json:"gasPrice"`
 	Hash     string `json:"hash"`
+	// BlockHash is empty while the tx waits to be mined (the node answers null)
+	BlockHash string `json:"blockHash"`
 }
 
 type JSONRpcResp struct {
@@ -182,6 +185,21 @@ func (r *RPCClient) GetTxReceipt(hash string) (*TxReceipt, error) {
 	}
 	if rpcResp.Result != nil {
 		var reply *TxReceipt
+		err = json.Unmarshal(*rpcResp.Result, &reply)
+		return reply, err
+	}
+	return nil, nil
+}
+
+// GetTxByHash gives the tx as the node knows it: mined (BlockHash set) or waiting to be mined. It gives
+// nil when the node does not know the tx (never sent to it, or dropped from its pool).
+func (r *RPCClient) GetTxByHash(hash string) (*Tx, error) {
+	rpcResp, err := r.doPost(r.Url, "eth_getTransactionByHash", []string{hash})
+	if err != nil {
+		return nil, err
+	}
+	if rpcResp.Result != nil {
+		var reply *Tx
 		err = json.Unmarshal(*rpcResp.Result, &reply)
 		return reply, err
 	}

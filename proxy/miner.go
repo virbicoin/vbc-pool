@@ -84,8 +84,10 @@ func makeSeedHash(epoch uint64) (sh common.Hash) {
 // new attempt after blockSubmitWindow: the miner waits for the answer. The node keeps its work for
 // several blocks, so a solution whose first attempt never reached it still makes the block. When
 // only the answer was lost, Gvbc takes the same solution again and answers true; Ovbc answers false
-// (the block is already in its chain), and the solution is credited as a share, as it is whenever
-// the node does not take it.
+// (the block is already in its chain). So once an attempt has gone without an answer, a solution the
+// node then turns down or never answers for is looked for in the node's chain: it made the block when
+// the node's block at its height has its nonce and mix digest. Otherwise it is credited as a share,
+// as it is whenever the node does not take it.
 var (
 	blockSubmitAttempts = 3
 	blockSubmitPause    = 500 * time.Millisecond
@@ -93,18 +95,46 @@ var (
 )
 
 // submitBlock sends a block solution to node, the upstream that gave out its work (the current
-// upstream when that is not known): another node does not know the work and turns it down.
-func (s *ProxyServer) submitBlock(node *rpc.RPCClient, params []string) (bool, error) {
+// upstream when that is not known): another node does not know the work and turns it down. height
+// is the height of the work, where the block is looked for when an attempt went without an answer.
+func (s *ProxyServer) submitBlock(node *rpc.RPCClient, params []string, height uint64) (bool, error) {
 	if node == nil {
 		node = s.rpc()
 	}
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		ok, err := node.SubmitBlock(params)
-		if err == nil || attempt >= blockSubmitAttempts || time.Since(start) >= blockSubmitWindow {
+		// the node took it, or turned down the first attempt, which certainly reached it
+		if ok || (err == nil && attempt == 1) {
 			return ok, err
 		}
-		log.Printf("Block submission to %s failed (%v): sending it again", node.Name, err)
+		if err != nil && attempt < blockSubmitAttempts && time.Since(start) < blockSubmitWindow {
+			log.Printf("Block submission to %s failed (%v): sending it again", node.Name, err)
+			time.Sleep(blockSubmitPause)
+			continue
+		}
+		// An earlier attempt got no answer: it may have made the block, with only its answer lost
+		if blockInChain(node, params, height, start) {
+			log.Printf("Block at height %d with nonce %s is in the chain of %s: an attempt whose answer was lost made it", height, params[0], node.Name)
+			return true, nil
+		}
+		return ok, err
+	}
+}
+
+// blockInChain tells whether node's block at height has the solution's nonce and mix digest. While the
+// node gives no block there (no answer, or not there yet), it asks again, as the attempts to submit
+// do, and once at least.
+func blockInChain(node *rpc.RPCClient, params []string, height uint64, start time.Time) bool {
+	for attempt := 1; ; attempt++ {
+		block, err := node.GetBlockByHeight(int64(height))
+		if err == nil && block != nil {
+			return strings.EqualFold(block.Nonce, params[0]) && strings.EqualFold(block.MixHash, params[2])
+		}
+		if attempt >= blockSubmitAttempts || time.Since(start) >= blockSubmitWindow {
+			log.Printf("No block at height %d from %s to look for the solution in (error: %v)", height, node.Name, err)
+			return false
+		}
 		time.Sleep(blockSubmitPause)
 	}
 }
@@ -147,7 +177,7 @@ func (s *ProxyServer) processShare(login, id, ip string, p *port, t *BlockTempla
 	}
 
 	if verifyBlock(block) {
-		ok, err := s.submitBlock(h.upstream, params)
+		ok, err := s.submitBlock(h.upstream, params, h.height)
 		switch {
 		case err != nil:
 			log.Printf("Block submission failure at height %v for %v: %v (credited as a share)", h.height, hashNoNonce, err)

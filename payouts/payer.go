@@ -74,6 +74,18 @@ type PayoutsProcessor struct {
 	// How often, and for how long, a payout tx is looked up until it is mined
 	receiptCheckInterval time.Duration
 	receiptTimeout       time.Duration
+
+	// The payout tx that was not mined within receiptTimeout, until it is seen mined
+	unconfirmed *unconfirmedPayout
+}
+
+// unconfirmedPayout is a payout tx that was sent, written as paid, and not mined in time. While the
+// node holds it unmined, no further payout is sent: a tx sent after it takes the next nonce and waits
+// behind it, and every round would debit and write one more payment that is not made.
+type unconfirmedPayout struct {
+	txHash string
+	login  string
+	amount int64
 }
 
 func NewPayoutsProcessor(cfg *PayoutsConfig, backend *storage.RedisClient) *PayoutsProcessor {
@@ -134,6 +146,9 @@ func (u *PayoutsProcessor) Start() {
 func (u *PayoutsProcessor) process() {
 	if u.halt {
 		log.Println("Payments suspended due to last critical error:", u.lastFail)
+		return
+	}
+	if !u.settleUnconfirmed() {
 		return
 	}
 	mustPay := 0
@@ -242,10 +257,12 @@ func (u *PayoutsProcessor) process() {
 		if !u.waitForReceipt(login, txHash) {
 			// The payment is already written and the lock released, so there is nothing to resolve
 			// in the backend. The next tx is not stacked on one that may never be mined: the round
-			// ends here and the remaining payees are paid in a later one.
+			// ends here, and the next rounds look the tx up first and pay the remaining payees once
+			// it is mined.
+			u.unconfirmed = &unconfirmedPayout{txHash: txHash, login: login, amount: amount}
 			log.Printf("Payout tx %s for %s, %v Shannon, was not confirmed within %v. It is recorded as paid: "+
 				"check the tx in a block explorer and see \"Transaction Didn't Confirm\" in docs/PAYOUTS.md. "+
-				"No further payouts in this round", txHash, login, amount, u.receiptTimeout)
+				"No further payouts until it is mined", txHash, login, amount, u.receiptTimeout)
 			break
 		}
 	}
@@ -297,6 +314,49 @@ func (u *PayoutsProcessor) waitForReceipt(login, txHash string) bool {
 			return false
 		}
 	}
+}
+
+// settleUnconfirmed looks up the payout tx that an earlier round left unmined, and tells whether this
+// round may send payouts: when there is none, or it has been mined since. While the node still holds
+// it, the round sends nothing. When the node does not know it any more (it was dropped), its payee
+// was debited but not paid, and payouts halt for the operator (docs/PAYOUTS.md): a new tx would take
+// its nonce, and could itself be undone if the dropped one is still mined somewhere. When the node
+// cannot be asked, the round sends nothing and the next one asks again.
+func (u *PayoutsProcessor) settleUnconfirmed() bool {
+	tx := u.unconfirmed
+	if tx == nil {
+		return true
+	}
+	receipt, err := u.rpc.GetTxReceipt(tx.txHash)
+	mined := err == nil && receipt != nil && receipt.Confirmed()
+	var known *rpc.Tx
+	if err == nil && !mined {
+		known, err = u.rpc.GetTxByHash(tx.txHash)
+	}
+	switch {
+	case err != nil:
+		log.Printf("No payouts in this round: failed to look up payout tx %s for %s, which was not confirmed in time: %v", tx.txHash, tx.login, err)
+		return false
+	case mined:
+		if !receipt.Successful() {
+			log.Printf("Payout tx failed for %s: %s. Address contract throws on incoming tx.", tx.login, tx.txHash)
+		}
+	case known == nil:
+		err := fmt.Errorf("payout tx %s for %s, %v Shannon, was not mined and the node does not know it any more: "+
+			"the payee was debited but not paid", tx.txHash, tx.login, tx.amount)
+		log.Printf("%v. Payouts are halted: see \"Transaction Didn't Confirm\" in docs/PAYOUTS.md, then restart payouts", err)
+		u.halt = true
+		u.lastFail = err
+		return false
+	case len(known.BlockHash) == 0:
+		log.Printf("Payout tx %s for %s, %v Shannon, is still waiting to be mined: no payouts in this round, "+
+			"so that no tx waits behind it (see \"Transaction Didn't Confirm\" in docs/PAYOUTS.md)", tx.txHash, tx.login, tx.amount)
+		return false
+	}
+	// mined (when only the tx says so, its receipt is not there yet)
+	log.Printf("Payout tx %s for %s, %v Shannon, which was not confirmed in time, is mined now: payouts go on", tx.txHash, tx.login, tx.amount)
+	u.unconfirmed = nil
+	return true
 }
 
 func (self PayoutsProcessor) isUnlockedAccount() bool {

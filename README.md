@@ -514,7 +514,7 @@ then `CONFIG REWRITE`); connections that are already open stay logged in. A repl
 ### Notes
 
 * Unlocking and payouts are sequential, 1st tx go, 2nd waiting for 1st to confirm and so on. You can disable that in code. Carefully read `docs/PAYOUTS.md`.
-* A payout tx that is not mined within `receiptTimeout` (30 minutes by default) ends the payout round instead of blocking it for ever; the payees that are left are paid in the next round. The payment stays recorded as paid, so check that tx by hand.
+* A payout tx that is not mined within `receiptTimeout` (30 minutes by default) ends the payout round instead of blocking it for ever. The payment stays recorded as paid. The next rounds look that tx up first and send nothing while the node holds it unmined; the payees that are left are paid in the first round after it is mined. If the node drops it, payouts halt, as its payee was debited but not paid: see "Transaction Didn't Confirm" in `docs/PAYOUTS.md`.
 * A payee whose login is not a valid address (or is the zero address) is skipped and logged; nothing is sent, locked or debited for it.
 * The unlocker retries in its next round when it cannot read the chain height, its block lists or blocks from the node (for example while Redis or the node restarts). It still **halts on bad block data or a failed write**, and **payouts halt on backend or node RPC errors during a payment** (a failed read of the pool balance before a payment ends the round instead, and the next round tries again). In that case check everything and restart.
 * You must restart module if you see errors with the word *suspended*.

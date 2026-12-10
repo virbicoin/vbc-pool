@@ -123,10 +123,88 @@ func TestABlockIsSentAgainWhileTheNodeGivesNoAnswer(t *testing.T) {
 	}
 }
 
+// workHeightLookups is how many times the node was asked for its block at the height of the work
+// (30000), where the proxy looks for a solution whose answer may have been lost.
+func workHeightLookups(node *fakeNode) int {
+	return node.count("eth_getBlockByNumber(0x7530)")
+}
+
+// A block's solution whose answer was lost, while the node made the block of it: the next attempt is
+// turned down, as Ovbc does for a block already in its chain. The node's block at the work's height
+// has the solution's nonce and mix digest, so the solution is recorded as a block, also when the node
+// gives that block only at the second look (it was still importing it). It used to be credited as a
+// share: the block's reward went to the pool account, and to none of the miners.
+func TestABlockWhoseAnswerWasLostIsRecordedFromTheNodesChain(t *testing.T) {
+	quickBlockResubmits(t)
+	for _, c := range []struct {
+		name      string
+		importLag int
+	}{
+		{"in the chain", 0},
+		{"in the chain at the second look", 1},
+	} {
+		s, _, high, node, prefix := testCappedProxy(t)
+		node.Lock()
+		node.loseAnswers = 1
+		node.importLag = c.importLag
+		node.Unlock()
+
+		if resp := submitOverStratum(t, s, high); resp.Result != true || resp.Error != nil {
+			t.Fatalf("%s: the block's solution answered %+v, want true", c.name, resp)
+		}
+		if got := node.count("eth_submitWork"); got != 2 {
+			t.Errorf("%s: the node was sent the block %d times, want 2", c.name, got)
+		}
+		if got := workHeightLookups(node); got != 1+c.importLag {
+			t.Errorf("%s: the block at the work's height was looked up %d times, want %d", c.name, got, 1+c.importLag)
+		}
+		if got := blockCandidatesOf(t, s, prefix); got != 1 {
+			t.Errorf("%s: %d block candidates, want 1", c.name, got)
+		}
+		// a block ends the round: its shares go with the block, and none is left in the round
+		if got := roundSharesOf(t, s, prefix); got != 0 {
+			t.Errorf("%s: round shares %d, want none after the block", c.name, got)
+		}
+	}
+}
+
+// A block's solution whose first attempt got no answer, and that the node then turns down while its
+// block at the work's height is another one (another miner's block came first), is a share: it is
+// answered as valid and credited with the share difficulty, and no block is recorded.
+func TestABlockThatLostToAnotherBlockIsCreditedAsAShare(t *testing.T) {
+	quickBlockResubmits(t)
+	shareDiff := mainnetBlocks[1].difficulty.Int64()
+	s, _, high, node, prefix := testCappedProxy(t)
+	node.Lock()
+	node.failSubmits = 1
+	node.rejectBlocks = true
+	node.chain = map[string]map[string]interface{}{"0x7530": {
+		"number": "0x7530", "nonce": "0x0000000000000001", "mixHash": mainnetShare()[2], "transactions": []string{}, "uncles": []string{},
+	}}
+	node.Unlock()
+
+	if resp := submitOverStratum(t, s, high); resp.Result != true || resp.Error != nil {
+		t.Fatalf("the block's solution answered %+v, want true", resp)
+	}
+	if got := node.count("eth_submitWork"); got != 2 {
+		t.Errorf("the node was sent the block %d times, want 2", got)
+	}
+	if got := workHeightLookups(node); got != 1 {
+		t.Errorf("the block at the work's height was looked up %d times, want 1", got)
+	}
+	if got := blockCandidatesOf(t, s, prefix); got != 0 {
+		t.Errorf("%d block candidates, want none", got)
+	}
+	if got := roundSharesOf(t, s, prefix); got != shareDiff {
+		t.Errorf("round shares %d, want the share's difficulty %d", got, shareDiff)
+	}
+}
+
 // A block's solution that the node turns down, or never answers for, is still a valid share: it is
 // answered as valid and credited with the share difficulty, and no block is recorded. It used to
 // count as an invalid share when the node turned it down, and to credit nothing when the node gave
-// no answer.
+// no answer. A solution turned down at the first attempt (which reached the node) is not looked for
+// in the chain; one never answered for is, once.
 func TestABlockTheNodeDoesNotTakeIsCreditedAsAShare(t *testing.T) {
 	quickBlockResubmits(t)
 	shareDiff := mainnetBlocks[1].difficulty.Int64() // the high port's share difficulty for this work
@@ -134,9 +212,10 @@ func TestABlockTheNodeDoesNotTakeIsCreditedAsAShare(t *testing.T) {
 		name     string
 		set      func(*fakeNode)
 		attempts int
+		lookups  int
 	}{
-		{"turned down", func(n *fakeNode) { n.rejectBlocks = true }, 1},
-		{"no answer", func(n *fakeNode) { n.failSubmits = blockSubmitAttempts + 1 }, blockSubmitAttempts},
+		{"turned down", func(n *fakeNode) { n.rejectBlocks = true }, 1, 0},
+		{"no answer", func(n *fakeNode) { n.failSubmits = blockSubmitAttempts + 1 }, blockSubmitAttempts, 1},
 	} {
 		s, _, high, node, prefix := testCappedProxy(t)
 		node.Lock()
@@ -148,6 +227,9 @@ func TestABlockTheNodeDoesNotTakeIsCreditedAsAShare(t *testing.T) {
 		}
 		if got := node.count("eth_submitWork"); got != c.attempts {
 			t.Errorf("%s: the node was sent the block %d times, want %d", c.name, got, c.attempts)
+		}
+		if got := workHeightLookups(node); got != c.lookups {
+			t.Errorf("%s: the block at the work's height was looked up %d times, want %d", c.name, got, c.lookups)
 		}
 		if got := blockCandidatesOf(t, s, prefix); got != 0 {
 			t.Errorf("%s: %d block candidates, want none", c.name, got)

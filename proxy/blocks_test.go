@@ -16,12 +16,21 @@ import (
 // takes every block (eth_submitWork answers true) unless rejectBlocks is set, and gives no answer to
 // the next failSubmits blocks (a reply that is not JSON, as from a proxy in front of a node that is
 // down).
+//
+// chain holds the blocks it gives for a height (eth_getBlockByNumber with that number), and the
+// pending block for any other. The next loseAnswers blocks it takes go into chain at the work's height
+// with their answer lost (as for failSubmits), and it turns the same solution down afterwards, as Ovbc
+// does for a block already in its chain. The next importLag reads of that height answer null, as from
+// a node that has not imported the block yet.
 type fakeNode struct {
 	sync.Mutex
 	work         []string
 	calls        map[string]int
 	rejectBlocks bool
 	failSubmits  int
+	chain        map[string]map[string]interface{}
+	loseAnswers  int
+	importLag    int
 }
 
 func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +51,15 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "eth_getWork":
 		result = n.work
 	case "eth_getBlockByNumber":
+		height := fmt.Sprint(req.Params[0])
+		if len(n.work) > 3 && height == n.work[3] && n.importLag > 0 {
+			n.importLag--
+			break // null
+		}
+		if block, ok := n.chain[height]; ok {
+			result = block
+			break
+		}
 		result = map[string]interface{}{"number": "0x10", "difficulty": "0x3e8", "transactions": []string{}, "uncles": []string{}}
 	case "eth_blockNumber":
 		result = "0xf"
@@ -50,6 +68,22 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			n.failSubmits--
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 			return
+		}
+		nonce, mixDigest := fmt.Sprint(req.Params[0]), fmt.Sprint(req.Params[2])
+		if n.loseAnswers > 0 {
+			n.loseAnswers--
+			if n.chain == nil {
+				n.chain = map[string]map[string]interface{}{}
+			}
+			n.chain[n.work[3]] = map[string]interface{}{
+				"number": n.work[3], "nonce": nonce, "mixHash": mixDigest, "transactions": []string{}, "uncles": []string{},
+			}
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		if block, ok := n.chain[n.work[3]]; ok && block["nonce"] == nonce {
+			result = false // already in its chain
+			break
 		}
 		result = !n.rejectBlocks
 	}

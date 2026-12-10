@@ -48,6 +48,8 @@ type fakeNode struct {
 	mine         bool     // a sent tx gets a receipt
 	mineAfter    int      // lookups answered "not mined yet" before the receipt appears
 	status       string   // status of the receipts, 0x1 if empty
+	dropped      bool     // the node no longer knows the txs it took (eth_getTransactionByHash answers null)
+	lookupError  string   // eth_getTransactionReceipt and eth_getTransactionByHash fail with this message
 	sent         []map[string]string
 	calls        map[string]int
 	lookups      map[string]int
@@ -106,7 +108,29 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.Unmarshal(req.Params, &params)
 		n.sent = append(n.sent, params[0])
 		reply["result"] = fmt.Sprintf("0x%064x", len(n.sent))
+	case "eth_getTransactionByHash":
+		if n.lookupError != "" {
+			fail(n.lookupError)
+			break
+		}
+		var params []string
+		json.Unmarshal(req.Params, &params)
+		reply["result"] = nil
+		for i := range n.sent {
+			if fmt.Sprintf("0x%064x", i+1) != params[0] || n.dropped {
+				continue
+			}
+			tx := map[string]interface{}{"hash": params[0], "blockHash": nil} // waits to be mined
+			if n.mine {
+				tx["blockHash"] = "0x" + strings.Repeat("cd", 32)
+			}
+			reply["result"] = tx
+		}
 	case "eth_getTransactionReceipt":
+		if n.lookupError != "" {
+			fail(n.lookupError)
+			break
+		}
 		var params []string
 		json.Unmarshal(req.Params, &params)
 		n.lookups[params[0]]++
@@ -414,6 +438,111 @@ func TestProcessStopsWaitingForATxThatIsNotMined(t *testing.T) {
 	}
 	expectAccount(t, backend, second, "0", "0", "1000000000")
 	expectNothingToResolve(t, backend)
+}
+
+// roundWithAnUnminedTx runs a round that sends one of two payouts, whose tx the node does not mine in
+// time, and gives the payee paid and the one left.
+func roundWithAnUnminedTx(t *testing.T, node *fakeNode, backend *storage.RedisClient, u *PayoutsProcessor) (first, second string) {
+	t.Helper()
+	node.set(func(n *fakeNode) { n.mine = false })
+	u.receiptTimeout = 30 * time.Millisecond
+	credit(t, backend, minerA, oneCoin)
+	credit(t, backend, minerB, oneCoin)
+	runRound(t, u)
+	to := node.paidTo()
+	if len(to) != 1 {
+		t.Fatalf("transactions sent to %v, want one", to)
+	}
+	if to[0] == minerA {
+		return minerA, minerB
+	}
+	return minerB, minerA
+}
+
+// A payout tx that was not mined in time keeps the next rounds from sending while the node still
+// holds it unmined: a tx sent after it would take the next nonce and wait behind it, and each round
+// would debit and write one more payment that is not made (it used to). The same holds while the node
+// cannot be asked about it, and payouts do not halt. The round after it is mined pays the payee that
+// was left.
+func TestProcessSendsNothingWhileATxThatWasNotMinedWaits(t *testing.T) {
+	backend := testBackend(t)
+	node := newFakeNode()
+	u := testProcessor(t, node, backend)
+	first, second := roundWithAnUnminedTx(t, node, backend, u)
+	txHash := fmt.Sprintf("0x%064x", 1)
+
+	runRound(t, u) // the node holds the tx unmined
+	node.set(func(n *fakeNode) { n.lookupError = "connection reset by peer" })
+	runRound(t, u) // the node cannot be asked
+	node.set(func(n *fakeNode) { n.lookupError = "" })
+	runRound(t, u) // unmined again
+
+	if to := node.paidTo(); len(to) != 1 {
+		t.Fatalf("transactions sent to %v, want none after the tx that waits", to)
+	}
+	if got := node.count("eth_getTransactionByHash"); got != 2 {
+		t.Errorf("the tx was looked up in the node's pool %d times, want once in each of the 2 rounds the node answered", got)
+	}
+	if got := node.count("net_peerCount"); got != 1 {
+		t.Errorf("the peers were counted %d times, want only in the first round: the others pay no one", got)
+	}
+	expectAccount(t, backend, first, "0", "0", "1000000000")
+	expectAccount(t, backend, second, "1000000000", "", "")
+	expectNothingToResolve(t, backend)
+	if u.halt {
+		t.Fatalf("payouts halted: %v", u.lastFail)
+	}
+
+	// mined: the next round pays the payee that was left, and the tx is not looked up again after
+	node.set(func(n *fakeNode) { n.mine = true })
+	runRound(t, u)
+	if to := node.paidTo(); len(to) != 2 || to[1] != second {
+		t.Fatalf("transactions sent to %v, want %s paid once the tx was mined", to, second)
+	}
+	expectAccount(t, backend, second, "0", "0", "1000000000")
+	expectNothingToResolve(t, backend)
+	if u.unconfirmed != nil {
+		t.Errorf("the mined tx %s is still waited for", u.unconfirmed.txHash)
+	}
+	lookups := node.receiptLookups(txHash)
+	runRound(t, u)
+	if got := node.receiptLookups(txHash); got != lookups {
+		t.Errorf("the mined tx was looked up %d more times", got-lookups)
+	}
+}
+
+// A payout tx that was not mined in time and that the node no longer knows (it was dropped) halts
+// payouts: its payee was debited but not paid, which the operator settles by hand (docs/PAYOUTS.md),
+// and a new tx would take its nonce. Nothing more is sent, debited or locked, and the payment stays
+// written as it was.
+func TestProcessHaltsWhenATxThatWasNotMinedIsDropped(t *testing.T) {
+	backend := testBackend(t)
+	node := newFakeNode()
+	u := testProcessor(t, node, backend)
+	first, second := roundWithAnUnminedTx(t, node, backend, u)
+	txHash := fmt.Sprintf("0x%064x", 1)
+
+	node.set(func(n *fakeNode) { n.dropped = true })
+	runRound(t, u)
+	if !u.halt || u.lastFail == nil || !strings.Contains(u.lastFail.Error(), txHash) {
+		t.Fatalf("halt %v with %v, want payouts halted for the dropped tx %s", u.halt, u.lastFail, txHash)
+	}
+	if to := node.paidTo(); len(to) != 1 {
+		t.Fatalf("transactions sent to %v, want none after the dropped tx", to)
+	}
+	expectAccount(t, backend, first, "0", "0", "1000000000")
+	expectAccount(t, backend, second, "1000000000", "", "")
+	if all := members(backend, "payments:all"); len(all) != 1 || all[0] != txHash+":"+first+":1000000000" {
+		t.Errorf("payments %v, want the one to %s", all, first)
+	}
+	expectNothingToResolve(t, backend)
+
+	// halted: later rounds do not touch the node
+	calls := node.totalCalls()
+	runRound(t, u)
+	if got := node.totalCalls(); got != calls {
+		t.Errorf("the node was asked %d more times while payouts were halted", got-calls)
+	}
 }
 
 func TestProcessGoesOnAfterAMinedTxThatFailed(t *testing.T) {

@@ -69,6 +69,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+#### Block Solutions: A Block Whose Answer Was Lost Is Recorded From the Node's Chain - December 10, 2026
+
+- **When a block's solution is sent again and the node then answers false, or never answers, the proxy looks up the block at the work's height in that node's chain** (`eth_getBlockByNumber`). When that block's nonce and mix digest are the solution's, an attempt whose answer was lost made the block, and it is recorded as a block candidate, as one the node took. Before, it was credited as a share: Ovbc answers false to a solution whose block is already in its chain, so the block was mined, and its reward went to the pool's account, but with no candidate the unlocker never shared it out to the miners
+  - Only a match is recorded (a candidate starts a new round). When the block at that height is another one (the solution lost the race), or the node has none there within the same three attempts and 15 seconds, the solution is credited as a share, as before
+  - A first attempt answered false (the node turns the block down) is not looked up, and Gvbc, which takes the same solution again, needs no lookup
+  - `rpc.GetBlockReply` reads the block's `mixHash`
+- `proxy/submit_test.go`: an answer that was lost, with the block in the node's chain at the first or the second look, is recorded as a block (failed before this fix); a solution beaten by another block at its height is credited as a share
+
+#### Payouts: Nothing Is Sent While a Payout Tx That Timed Out Waits to Be Mined - December 10, 2026
+
+- **After a payout tx is not mined within `receiptTimeout`, the next rounds ask the node about it before they send anything** (`eth_getTransactionReceipt`, then `eth_getTransactionByHash` through a new `rpc.GetTxByHash`):
+  - Mined: the round pays the payees that are left, as before
+  - Still in the node's pool, unmined, or the node cannot be asked: the round sends nothing, and payouts go on by themselves once it is mined. Before, the next round sent the next payment, which took the next nonce and waited behind the first; every round debited and wrote one more payment that was not made
+  - The node does not know it any more (it was dropped): payouts halt, as its payee was debited but not paid. A new tx would take its nonce. See "Transaction Didn't Confirm" in `docs/PAYOUTS.md`
+- The tx is kept in memory: after a restart of the payouts module the next round pays as usual, so the docs say to restart it only once that tx is settled
+- `payouts/payer_test.go`: the rounds after an unmined tx send nothing while the node holds it or cannot be asked, and pay once it is mined; a dropped tx halts payouts (both failed before this fix)
+
 #### Block Solutions: Sent to the Node That Gave Out the Work, and Again When It Gives No Answer - December 9, 2026
 
 - **A block's solution goes to the node that gave out its work**, also when the proxy has moved to another upstream since. Another node does not know the work and turns the block down; before, the solution went to whichever upstream was current
