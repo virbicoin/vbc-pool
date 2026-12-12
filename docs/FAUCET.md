@@ -82,6 +82,7 @@ Create a dedicated configuration file for the faucet service:
     "amount": 10000000000000000,
     "cooldownMinutes": 1440,
     "maxDailyPerIP": 10,
+    "maxDailyTotal": 100,
     "address": "0xYourFaucetAddress",
     "daemon": "http://127.0.0.1:8329",
     "timeout": "10s",
@@ -101,15 +102,16 @@ Create a dedicated configuration file for the faucet service:
 | `enabled` | bool | Enable/disable the faucet |
 | `amount` | int64 | Amount in wei per request (10^18 = 1 coin) |
 | `cooldownMinutes` | int64 | Minutes before same address can request again |
-| `maxDailyPerIP` | int | Maximum requests per IP per day |
+| `maxDailyPerIP` | int | Maximum requests per IP per UTC day (IPv6: per /64). Required |
+| `maxDailyTotal` | int | Maximum requests of everyone together per UTC day. Required: without it (or `maxDailyPerIP`) the faucet stays off |
 | `address` | string | Faucet wallet address (must be unlocked in geth) |
 | `daemon` | string | Geth RPC endpoint (use localhost!) |
 | `timeout` | string | RPC timeout |
 | `gas` | string | Gas limit in hex (0x5208 = 21000 for simple transfer) |
 | `gasPrice` | string | Gas price in hex (0x3B9ACA00 = 1 Gwei) |
 | `autoGas` | bool | Let node determine gas price automatically |
-| `allowedOrigins` | []string | CORS allowed origins (empty = allow all) |
-| `trustProxy` | bool | Trust X-Forwarded-For header |
+| `allowedOrigins` | []string | Sites whose pages may call the faucet: `https://pool.example.com`, or `https://*.example.com` for its subdomains. Browser requests from other sites are refused (empty = any site, except requests a browser marks as cross-site) |
+| `trustProxy` | bool | Behind nginx: count each visitor by `X-Real-IP`, which nginx must set from `$remote_addr`. `X-Forwarded-For` and the request body are never used |
 
 ### 4. Frontend Configuration (config.json)
 
@@ -169,6 +171,11 @@ location /api/faucet {
 }
 ```
 
+With `trustProxy: true` the faucet counts each visitor by `X-Real-IP`. Set it from `$remote_addr` as above, so that
+it replaces whatever the client sent, and let only this nginx reach the faucet port. If nginx itself sits behind
+Cloudflare or another proxy, restore the visitor's address first (`set_real_ip_from` and `real_ip_header`),
+or every visitor is counted as that proxy.
+
 ## API Endpoints
 
 ### GET /api/faucet
@@ -204,8 +211,7 @@ Request coins from the faucet.
 
 ```json
 {
-  "address": "0x1234567890abcdef1234567890abcdef12345678",
-  "ip": "203.0.113.1"
+  "address": "0x1234567890abcdef1234567890abcdef12345678"
 }
 ```
 
@@ -227,9 +233,12 @@ Request coins from the faucet.
 | Status | Error | Description |
 |--------|-------|-------------|
 | 400 | Invalid wallet address | Address format is incorrect |
+| 403 | Requests from this site are not accepted | A browser request from a site not in `allowedOrigins` |
+| 415 | Send the request as JSON | The body was not sent as `application/json` |
 | 429 | Too many requests | IP rate limit exceeded |
 | 429 | Address on cooldown | Must wait before requesting again |
-| 503 | Faucet is disabled | Faucet not enabled in config |
+| 503 | Faucet is disabled | Faucet not enabled in config (or a daily limit is missing) |
+| 503 | Today's coins are given out | `maxDailyTotal` reached; it starts again at 00:00 UTC |
 | 500 | Transaction failed | RPC error or insufficient funds |
 
 ## Security Considerations
@@ -271,7 +280,7 @@ Restrict allowed origins in production:
 ```json
 {
   "faucet": {
-    "allowedOrigins": ["https://pool.example.com"]
+    "allowedOrigins": ["https://pool.example.com", "https://*.example.org"]
   }
 }
 ```
@@ -314,7 +323,7 @@ Check the `daemon` URL in faucet config points to geth RPC port.
 If users can bypass rate limits:
 
 1. Check `trustProxy` setting matches your deployment
-2. Ensure nginx is setting `X-Real-IP` or `X-Forwarded-For`
+2. Ensure nginx sets `X-Real-IP` from `$remote_addr` (the faucet does not read `X-Forwarded-For`)
 3. Verify frontend and backend rate limiting are both active
 
 ## Monitoring

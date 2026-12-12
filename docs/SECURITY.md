@@ -152,6 +152,7 @@ The faucet module has multiple layers of security to prevent abuse and protect t
     "amount": 10000000000000000,
     "cooldownMinutes": 1440,
     "maxDailyPerIP": 10,
+    "maxDailyTotal": 100,
     "address": "0x...",
     "daemon": "http://127.0.0.1:8329",
     "timeout": "10s",
@@ -168,9 +169,10 @@ The faucet module has multiple layers of security to prevent abuse and protect t
 |---------|-------------|-----------------|
 | `amount` | Wei per request | Limit financial exposure |
 | `cooldownMinutes` | Per-address cooldown | Prevent address farming |
-| `maxDailyPerIP` | Daily requests per IP | Prevent IP-based abuse |
-| `allowedOrigins` | CORS whitelist | Prevent cross-site abuse |
-| `trustProxy` | Trust X-Forwarded-For | Only enable behind proxy |
+| `maxDailyPerIP` | Daily requests per IP (IPv6: per /64) | Prevent IP-based abuse |
+| `maxDailyTotal` | Daily requests of everyone | Caps what the faucet gives out in a day |
+| `allowedOrigins` | Sites allowed to call the faucet (`https://*.example.com` for subdomains) | Prevent cross-site abuse |
+| `trustProxy` | Count by X-Real-IP (set by nginx) | Only enable behind a proxy that sets it |
 
 ### Security Measures Implemented
 

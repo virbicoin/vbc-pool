@@ -3,10 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -21,15 +25,16 @@ type FaucetConfig struct {
 	Enabled         bool     `json:"enabled"`
 	Amount          int64    `json:"amount"`          // Amount in wei (1e18 = 1 coin)
 	CooldownMinutes int64    `json:"cooldownMinutes"` // Cooldown per address in minutes
-	MaxDailyPerIP   int      `json:"maxDailyPerIP"`   // Max requests per IP per day
+	MaxDailyPerIP   int      `json:"maxDailyPerIP"`   // Max requests per IP (IPv6: per /64) per UTC day
+	MaxDailyTotal   int      `json:"maxDailyTotal"`   // Max requests of everyone together per UTC day
 	Address         string   `json:"address"`         // Faucet wallet address
 	Daemon          string   `json:"daemon"`          // RPC endpoint
 	Timeout         string   `json:"timeout"`
 	Gas             string   `json:"gas"`
 	GasPrice        string   `json:"gasPrice"`
 	AutoGas         bool     `json:"autoGas"`
-	AllowedOrigins  []string `json:"allowedOrigins"` // CORS allowed origins (empty = allow all)
-	TrustProxy      bool     `json:"trustProxy"`     // Trust X-Forwarded-For header
+	AllowedOrigins  []string `json:"allowedOrigins"` // Sites whose pages may call the faucet; "https://*.example.com" covers subdomains (empty = any)
+	TrustProxy      bool     `json:"trustProxy"`     // Behind nginx: take the client IP from X-Real-IP, which nginx sets
 	Symbol          string   `json:"symbol"`         // Coin symbol (e.g., "VBC")
 }
 
@@ -38,11 +43,13 @@ type FaucetServer struct {
 	backend *storage.RedisClient
 	rpc     *rpc.RPCClient
 
-	// Rate limiting
-	ipRequests     map[string]*ipRequestInfo
-	ipRequestsMu   sync.RWMutex
-	addrCooldowns  map[string]int64
-	addrCooldownMu sync.RWMutex
+	// Rate limiting. One lock for all of it: a request takes its place in every limit at once,
+	// before the coins are sent, so requests that arrive together cannot all pass the checks.
+	limitsMu      sync.Mutex
+	day           int64            // start of the UTC day the counts below belong to (Unix seconds)
+	dayTotal      int              // requests of everyone today
+	ipRequests    map[string]int   // requests per client IP today
+	addrCooldowns map[string]int64 // when each address last got coins
 
 	// Statistics
 	totalRequests   int64
@@ -51,14 +58,8 @@ type FaucetServer struct {
 	statsMu         sync.RWMutex
 }
 
-type ipRequestInfo struct {
-	count     int
-	resetTime int64
-}
-
 type FaucetRequest struct {
 	Address string `json:"address"`
-	IP      string `json:"ip"`
 }
 
 type FaucetResponse struct {
@@ -77,10 +78,15 @@ func NewFaucetServer(cfg *FaucetConfig, backend *storage.RedisClient) *FaucetSer
 	f := &FaucetServer{
 		config:          cfg,
 		backend:         backend,
-		ipRequests:      make(map[string]*ipRequestInfo),
+		ipRequests:      make(map[string]int),
 		addrCooldowns:   make(map[string]int64),
 		totalSent:       big.NewInt(0),
 		uniqueAddresses: make(map[string]bool),
+	}
+	if cfg.Enabled && (cfg.MaxDailyPerIP <= 0 || cfg.MaxDailyTotal <= 0) {
+		// Without both limits one client, or everyone together, could empty the faucet wallet.
+		log.Printf("Faucet: maxDailyPerIP and maxDailyTotal must both be above 0; the faucet stays off")
+		cfg.Enabled = false
 	}
 	if cfg.Enabled {
 		f.rpc = rpc.NewRPCClient("Faucet", cfg.Daemon, cfg.Timeout)
@@ -102,31 +108,22 @@ func (f *FaucetServer) cleanupLoop() {
 	}
 }
 
-// cleanupExpiredEntries removes old IP and address entries
+// cleanupExpiredEntries drops the counts of past days and the cooldowns that have run out
 func (f *FaucetServer) cleanupExpiredEntries() {
 	now := time.Now().Unix()
-	dayStart := now - (now % 86400)
-
-	// Cleanup IP requests
-	f.ipRequestsMu.Lock()
-	for ip, info := range f.ipRequests {
-		if info.resetTime < dayStart {
-			delete(f.ipRequests, ip)
-		}
-	}
-	f.ipRequestsMu.Unlock()
-
-	// Cleanup address cooldowns
 	cooldownSeconds := f.config.CooldownMinutes * 60
-	f.addrCooldownMu.Lock()
+
+	f.limitsMu.Lock()
+	f.rollDay(now)
 	for addr, lastRequest := range f.addrCooldowns {
 		if now-lastRequest > cooldownSeconds {
 			delete(f.addrCooldowns, addr)
 		}
 	}
-	f.addrCooldownMu.Unlock()
+	ips, addresses := len(f.ipRequests), len(f.addrCooldowns)
+	f.limitsMu.Unlock()
 
-	log.Printf("Faucet cleanup: IP entries=%d, Address entries=%d", len(f.ipRequests), len(f.addrCooldowns))
+	log.Printf("Faucet cleanup: IP entries=%d, Address entries=%d", ips, addresses)
 }
 
 func (f *FaucetServer) GetStatus(w http.ResponseWriter, r *http.Request) {
@@ -193,22 +190,51 @@ func formatWeiToCoins(wei *big.Int) string {
 	return fmt.Sprintf("%.8f", f64)
 }
 
-// setCORSHeaders sets appropriate CORS headers based on configuration
+// setCORSHeaders lets the allowed sites read the faucet's answers (and pass the preflight of a JSON POST)
 func (f *FaucetServer) setCORSHeaders(w http.ResponseWriter, r *http.Request) {
-	origin := r.Header.Get("Origin")
 	if len(f.config.AllowedOrigins) == 0 {
 		// No restriction configured, allow all (development mode)
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-	} else {
-		// Check if origin is in allowed list
-		for _, allowed := range f.config.AllowedOrigins {
-			if origin == allowed {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-				break
-			}
+		return
+	}
+	w.Header().Set("Vary", "Origin")
+	if origin := r.Header.Get("Origin"); f.originAllowed(origin) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+	}
+}
+
+// originAllowed reports whether origin is in allowedOrigins. An entry is an exact origin
+// ("https://pool.example.com") or covers the subdomains of a domain ("https://*.example.com").
+func (f *FaucetServer) originAllowed(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	for _, allowed := range f.config.AllowedOrigins {
+		if origin == allowed {
+			return true
+		}
+		scheme, domain, wildcard := strings.Cut(allowed, "://*.")
+		if !wildcard {
+			continue
+		}
+		host, ok := strings.CutPrefix(origin, scheme+"://")
+		if ok && len(host) > len(domain)+1 && strings.HasSuffix(host, "."+domain) {
+			return true
 		}
 	}
+	return false
+}
+
+// fromAnotherSite reports a browser request sent by a page of a site that may not use the faucet. Without this,
+// any web page could make its visitors' browsers ask for coins for the page owner, each from a visitor's own IP.
+// With allowedOrigins the Origin header decides; without, the browser's Sec-Fetch-Site does. Clients other than
+// browsers send neither, and they ask from their own IP anyway.
+func (f *FaucetServer) fromAnotherSite(r *http.Request) bool {
+	if len(f.config.AllowedOrigins) > 0 {
+		origin := r.Header.Get("Origin")
+		return origin != "" && !f.originAllowed(origin)
+	}
+	return r.Header.Get("Sec-Fetch-Site") == "cross-site"
 }
 
 func (f *FaucetServer) HandleRequest(w http.ResponseWriter, r *http.Request) {
@@ -236,6 +262,19 @@ func (f *FaucetServer) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if f.fromAnotherSite(r) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(FaucetResponse{Error: "Requests from this site are not accepted"})
+		return
+	}
+	// A page on another site can send a form or text/plain body without asking first; a JSON body
+	// needs a preflight, which only the allowed sites pass (setCORSHeaders).
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		json.NewEncoder(w).Encode(FaucetResponse{Error: "Send the request as JSON"})
+		return
+	}
+
 	// Limit request body size to prevent DoS (max 1KB)
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
 
@@ -255,42 +294,28 @@ func (f *FaucetServer) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get client IP - only trust proxy headers if configured
-	ip := f.getClientIP(r, req.IP)
-
-	// Check IP rate limit
-	remaining, limited := f.checkIPRateLimit(ip)
-	if limited {
-		w.WriteHeader(http.StatusTooManyRequests)
-		json.NewEncoder(w).Encode(FaucetResponse{
-			Error:             "Too many requests from your IP. Please try again tomorrow.",
-			RemainingRequests: 0,
-		})
-		return
-	}
-
-	// Check address cooldown
-	cooldownRemaining := f.checkAddressCooldown(address)
-	if cooldownRemaining > 0 {
-		w.WriteHeader(http.StatusTooManyRequests)
-		json.NewEncoder(w).Encode(FaucetResponse{
-			Error:           fmt.Sprintf("This address is on cooldown. Please wait %d minutes.", cooldownRemaining/60),
-			CooldownSeconds: cooldownRemaining,
-		})
+	ip := f.clientIP(r)
+	now := time.Now().Unix()
+	remaining, status, refusal := f.reserve(ip, address, now)
+	if refusal != nil {
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(refusal)
 		return
 	}
 
 	// Send transaction
 	txHash, err := f.sendFaucetTransaction(address)
 	if err != nil {
+		if !mayHaveReachedTheNode(err) {
+			f.release(ip, address, now)
+		}
 		log.Printf("Faucet transaction failed for %s: %v", address, err)
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(FaucetResponse{Error: "Transaction failed. Please try again later."})
 		return
 	}
 
-	// Record the request
-	f.recordRequest(ip, address)
+	f.recordStats(address)
 
 	// Convert wei to coin units for display (1 coin = 1e18 wei)
 	amountInCoins := float64(f.config.Amount) / 1e18
@@ -308,7 +333,7 @@ func (f *FaucetServer) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		Amount:            f.config.Amount,
 		AmountFormatted:   fmt.Sprintf("%.6f", amountInCoins),
 		Symbol:            symbol,
-		RemainingRequests: remaining - 1,
+		RemainingRequests: remaining,
 	})
 }
 
@@ -339,69 +364,87 @@ func (f *FaucetServer) sendFaucetTransaction(to string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if txHash == "" {
+		return "", errors.New("the node returned no transaction hash")
+	}
 
 	return txHash, nil
 }
 
-func (f *FaucetServer) checkIPRateLimit(ip string) (remaining int, limited bool) {
-	f.ipRequestsMu.Lock()
-	defer f.ipRequestsMu.Unlock()
-
-	now := time.Now().Unix()
-	dayStart := now - (now % 86400) // Start of current day
-
-	info, exists := f.ipRequests[ip]
-	if !exists || info.resetTime < dayStart {
-		// New day or new IP
-		f.ipRequests[ip] = &ipRequestInfo{count: 0, resetTime: dayStart}
-		return f.config.MaxDailyPerIP, false
+// rollDay starts the counts of a new UTC day. Call it with limitsMu held.
+func (f *FaucetServer) rollDay(now int64) {
+	if day := now - now%86400; day != f.day {
+		f.day = day
+		f.dayTotal = 0
+		f.ipRequests = make(map[string]int)
 	}
-
-	remaining = f.config.MaxDailyPerIP - info.count
-	if remaining <= 0 {
-		return 0, true
-	}
-	return remaining, false
 }
 
-func (f *FaucetServer) checkAddressCooldown(address string) int64 {
-	f.addrCooldownMu.RLock()
-	lastRequest, exists := f.addrCooldowns[address]
-	f.addrCooldownMu.RUnlock()
+// reserve takes the request's place in the IP's count, the address's cooldown and the day's total, all at once.
+// It returns the requests the IP has left today, or the status and answer of a refusal.
+func (f *FaucetServer) reserve(ip, address string, now int64) (int, int, *FaucetResponse) {
+	f.limitsMu.Lock()
+	defer f.limitsMu.Unlock()
+	f.rollDay(now)
 
-	if !exists {
-		return 0
+	if f.ipRequests[ip] >= f.config.MaxDailyPerIP {
+		return 0, http.StatusTooManyRequests, &FaucetResponse{
+			Error: "Too many requests from your IP. Please try again tomorrow.",
+		}
+	}
+	if lastRequest, ok := f.addrCooldowns[address]; ok {
+		if wait := lastRequest + f.config.CooldownMinutes*60 - now; wait > 0 {
+			return 0, http.StatusTooManyRequests, &FaucetResponse{
+				Error:           fmt.Sprintf("This address is on cooldown. Please wait %d minutes.", wait/60),
+				CooldownSeconds: wait,
+			}
+		}
+	}
+	if f.dayTotal >= f.config.MaxDailyTotal {
+		return 0, http.StatusServiceUnavailable, &FaucetResponse{
+			Error: "The faucet has given out today's coins. Please try again tomorrow.",
+		}
 	}
 
-	now := time.Now().Unix()
-	cooldownEnd := lastRequest + f.config.CooldownMinutes*60
-	if now >= cooldownEnd {
-		// Cooldown expired
-		f.addrCooldownMu.Lock()
-		delete(f.addrCooldowns, address)
-		f.addrCooldownMu.Unlock()
-		return 0
-	}
-
-	return cooldownEnd - now
-}
-
-func (f *FaucetServer) recordRequest(ip string, address string) {
-	now := time.Now().Unix()
-
-	// Update IP count
-	f.ipRequestsMu.Lock()
-	if info, exists := f.ipRequests[ip]; exists {
-		info.count++
-	}
-	f.ipRequestsMu.Unlock()
-
-	// Update address cooldown
-	f.addrCooldownMu.Lock()
+	f.ipRequests[ip]++
+	f.dayTotal++
 	f.addrCooldowns[address] = now
-	f.addrCooldownMu.Unlock()
+	return f.config.MaxDailyPerIP - f.ipRequests[ip], 0, nil
+}
 
-	// Update statistics
+// release gives back the place reserve took at now, after a send that did not happen.
+func (f *FaucetServer) release(ip, address string, now int64) {
+	f.limitsMu.Lock()
+	defer f.limitsMu.Unlock()
+
+	if f.day == now-now%86400 { // otherwise a new day has already cleared the counts
+		if f.ipRequests[ip] > 0 {
+			f.ipRequests[ip]--
+		}
+		if f.dayTotal > 0 {
+			f.dayTotal--
+		}
+	}
+	if f.addrCooldowns[address] == now {
+		delete(f.addrCooldowns, address)
+	}
+}
+
+// mayHaveReachedTheNode reports whether a failed send could still have reached the node: the request went out and
+// the exchange broke (a timeout, a dropped connection), so the transaction may be in its pool. Such a place is kept,
+// so that the address is not paid twice. When the node answered with an error, or could not be reached at all,
+// nothing was sent and the place is given back.
+func mayHaveReachedTheNode(err error) bool {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return false
+	}
+	var opErr *net.OpError
+	return !errors.As(err, &opErr) || opErr.Op != "dial"
+}
+
+// recordStats counts a payout in the statistics and saves them to Redis
+func (f *FaucetServer) recordStats(address string) {
 	f.statsMu.Lock()
 	f.totalRequests++
 	f.totalSent.Add(f.totalSent, big.NewInt(f.config.Amount))
@@ -412,36 +455,28 @@ func (f *FaucetServer) recordRequest(ip string, address string) {
 	f.saveStats(address)
 }
 
-// getClientIP extracts client IP with security considerations
-// Only trusts proxy headers (X-Forwarded-For, X-Real-IP) if TrustProxy is enabled
-// When TrustProxy is false, always uses direct connection IP
-func (f *FaucetServer) getClientIP(r *http.Request, requestIP string) string {
-	// If TrustProxy is enabled, trust the IP from the request body (from frontend proxy)
+// clientIP is the key the per-IP limit counts by. Behind nginx (trustProxy) it is X-Real-IP, which nginx sets
+// from the connection and which overwrites whatever the client sent; X-Forwarded-For and the request body are the
+// client's own words and are not used. Without a valid X-Real-IP, or without trustProxy, it is the address of the
+// connection. IPv6 clients are counted per /64, the block one line usually gets.
+func (f *FaucetServer) clientIP(r *http.Request) string {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
 	if f.config.TrustProxy {
-		if requestIP != "" {
-			return requestIP
-		}
-
-		// Check X-Forwarded-For header
-		forwarded := r.Header.Get("X-Forwarded-For")
-		if forwarded != "" {
-			parts := strings.Split(forwarded, ",")
-			return strings.TrimSpace(parts[0])
-		}
-
-		// Check X-Real-IP header
-		realIP := r.Header.Get("X-Real-IP")
-		if realIP != "" {
-			return realIP
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(realIP) != nil {
+			host = realIP
 		}
 	}
-
-	// Fall back to RemoteAddr (direct connection IP)
-	addr := r.RemoteAddr
-	if idx := strings.LastIndex(addr, ":"); idx != -1 {
-		return addr[:idx]
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
 	}
-	return addr
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 // Redis key constants for faucet statistics

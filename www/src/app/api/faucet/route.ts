@@ -1,107 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
+import net from "net";
 import { isValidEthereumAddress } from "@/lib/formatters";
 import poolConfig from "@/lib/poolConfig";
 
-// In-memory storage for rate limiting (frontend-side additional protection)
-const requestHistory = new Map<string, { lastRequest: number; count: number }>();
-const addressHistory = new Map<string, number>();
-
-// Cleanup old entries periodically
-const CLEANUP_INTERVAL = 60 * 60 * 1000; // 1 hour
-let lastCleanup = Date.now();
-
-function cleanupOldEntries() {
-  const now = Date.now();
-  if (now - lastCleanup < CLEANUP_INTERVAL) return;
-
-  const cooldownMs = poolConfig.faucet.cooldownHours * 60 * 60 * 1000;
-  const dayMs = 24 * 60 * 60 * 1000;
-
-  for (const [key, timestamp] of addressHistory) {
-    if (now - timestamp > cooldownMs) {
-      addressHistory.delete(key);
-    }
-  }
-
-  for (const [key, data] of requestHistory) {
-    if (now - data.lastRequest > dayMs) {
-      requestHistory.delete(key);
-    }
-  }
-
-  lastCleanup = now;
-}
-
-// Get client IP from headers
-function getClientIP(request: NextRequest): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    return forwarded.split(",")[0].trim();
-  }
-  const realIP = request.headers.get("x-real-ip");
-  if (realIP) {
-    return realIP;
-  }
-  return "unknown";
-}
-
-// Check if IP is rate limited (frontend-side)
-function isIPRateLimited(ip: string): { limited: boolean; remainingRequests: number } {
-  const now = Date.now();
-  const dayMs = 24 * 60 * 60 * 1000;
-  const history = requestHistory.get(ip);
-
-  if (!history) {
-    return { limited: false, remainingRequests: poolConfig.faucet.maxDailyRequests };
-  }
-
-  // Reset count if it's been more than 24 hours
-  if (now - history.lastRequest > dayMs) {
-    requestHistory.delete(ip);
-    return { limited: false, remainingRequests: poolConfig.faucet.maxDailyRequests };
-  }
-
-  const remaining = poolConfig.faucet.maxDailyRequests - history.count;
-  return {
-    limited: history.count >= poolConfig.faucet.maxDailyRequests,
-    remainingRequests: Math.max(0, remaining),
-  };
-}
-
-// Check if address is on cooldown (frontend-side)
-function isAddressOnCooldown(address: string): { onCooldown: boolean; remainingMs: number } {
-  const lastRequest = addressHistory.get(address.toLowerCase());
-  if (!lastRequest) {
-    return { onCooldown: false, remainingMs: 0 };
-  }
-
-  const now = Date.now();
-  const cooldownMs = poolConfig.faucet.cooldownHours * 60 * 60 * 1000;
-  const elapsed = now - lastRequest;
-
-  if (elapsed >= cooldownMs) {
-    addressHistory.delete(address.toLowerCase());
-    return { onCooldown: false, remainingMs: 0 };
-  }
-
-  return { onCooldown: true, remainingMs: cooldownMs - elapsed };
-}
-
-// Record a faucet request (frontend-side)
-function recordRequest(ip: string, address: string) {
-  const now = Date.now();
-
-  // Update IP history
-  const ipHistory = requestHistory.get(ip);
-  if (ipHistory) {
-    ipHistory.count++;
-    ipHistory.lastRequest = now;
-  } else {
-    requestHistory.set(ip, { lastRequest: now, count: 1 });
-  }
-
-  // Update address history
-  addressHistory.set(address.toLowerCase(), now);
+// The visitor's IP as nginx saw it. nginx sets X-Real-IP from the connection, replacing whatever the client sent.
+// X-Forwarded-For is not used: its first value is whatever the client wrote.
+function getClientIP(request: NextRequest): string | undefined {
+  const realIP = request.headers.get("x-real-ip")?.trim();
+  return realIP && net.isIP(realIP) ? realIP : undefined;
 }
 
 export async function GET() {
@@ -189,75 +95,49 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Faucet is currently disabled" }, { status: 503 });
   }
 
-  // Cleanup old entries
-  cleanupOldEntries();
-
-  // Get client IP
-  const clientIP = getClientIP(request);
-
-  // Frontend-side rate limit check
-  const ipCheck = isIPRateLimited(clientIP);
-  if (ipCheck.limited) {
+  // Another site's page could otherwise make its visitors ask for coins for the page owner, each from the
+  // visitor's own IP. Browsers mark such requests, and a JSON body from another site needs a preflight first.
+  if (request.headers.get("sec-fetch-site") === "cross-site") {
     return NextResponse.json(
-      {
-        error: "Too many requests from your IP. Please try again tomorrow.",
-        remainingRequests: 0,
-      },
-      { status: 429 }
+      { error: "Requests from this site are not accepted" },
+      { status: 403 }
     );
+  }
+  if (
+    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json"
+  ) {
+    return NextResponse.json({ error: "Send the request as JSON" }, { status: 415 });
   }
 
   // Parse request body
-  let body: { address?: string };
+  let address: unknown;
   try {
-    body = await request.json();
+    ({ address } = await request.json());
   } catch {
     return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
   }
 
-  const { address } = body;
-
   // Validate address
-  if (!address) {
-    return NextResponse.json({ error: "Wallet address is required" }, { status: 400 });
-  }
-
-  if (!isValidEthereumAddress(address)) {
+  if (typeof address !== "string" || !isValidEthereumAddress(address)) {
     return NextResponse.json(
       { error: "Invalid wallet address format. Must be a valid Ethereum address (0x...)" },
       { status: 400 }
     );
   }
 
-  // Frontend-side address cooldown check
-  const cooldownCheck = isAddressOnCooldown(address);
-  if (cooldownCheck.onCooldown) {
-    const remainingHours = Math.ceil(cooldownCheck.remainingMs / (60 * 60 * 1000));
-    const remainingMinutes = Math.ceil(cooldownCheck.remainingMs / (60 * 1000));
-    const timeDisplay =
-      remainingHours > 1 ? `${remainingHours} hours` : `${remainingMinutes} minutes`;
-
-    return NextResponse.json(
-      {
-        error: `This address is on cooldown. Please wait ${timeDisplay} before requesting again.`,
-        remainingMs: cooldownCheck.remainingMs,
-      },
-      { status: 429 }
-    );
-  }
-
   try {
-    // Call backend faucet API (pool handles the transaction)
-    // Use faucet-specific backend URL if configured
+    // The backend keeps the limits (per IP, per address, per day) and counts by the X-Real-IP passed here.
+    const clientIP = getClientIP(request);
     const faucetBackendUrl = poolConfig.faucet.backendUrl || poolConfig.api.baseUrl;
     const backendUrl = `${faucetBackendUrl}/api/faucet`;
     const response = await fetch(backendUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        address: address,
-        ip: clientIP, // Pass IP to backend for its own rate limiting
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        ...(clientIP ? { "X-Real-IP": clientIP } : {}),
+      },
+      body: JSON.stringify({ address }),
+      signal: AbortSignal.timeout(15_000),
     });
 
     // Handle 404 - backend faucet not deployed yet
@@ -287,9 +167,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Success - record in frontend cache too
-    recordRequest(clientIP, address);
-
     // Use backend's formatted message if available
     const amountInCoins = data.amount ? data.amount / 1e18 : poolConfig.faucet.amount;
     return NextResponse.json({
@@ -301,7 +178,7 @@ export async function POST(request: NextRequest) {
       amount: data.amount || poolConfig.faucet.amount,
       amountFormatted: data.amountFormatted || amountInCoins.toFixed(4),
       symbol: poolConfig.coin.symbol,
-      remainingRequests: data.remainingRequests ?? ipCheck.remainingRequests - 1,
+      remainingRequests: data.remainingRequests,
       nextRequestTime: Date.now() + poolConfig.faucet.cooldownHours * 60 * 60 * 1000,
     });
   } catch (error) {
