@@ -56,6 +56,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+#### Release Workflow and CI Permissions - December 13, 2026
+
+- **A release is built only from a signed, annotated tag (`git tag -s`) whose commit is on `main`.** The release workflow checks this first and stops before the build for any other tag. A manual run is a test build and publishes nothing: it no longer takes a free-text tag name, which could publish any branch under any version
+  - The release is created as a draft with the binaries and their SHA-256 files attached (the repository uses immutable releases, which accept no files after publishing); publish it by hand
+  - Only the job that creates the draft release has write access to the repository. Lint, test and build are read-only
+  - The Docker job, which had never been enabled, is gone
+- Both workflows pin the actions they use to a commit instead of a movable tag, and start from a read-only token
+
 #### Redis Client: go-redis v9 - December 8, 2026
 
 - **The pool talks to Redis through `github.com/redis/go-redis/v9` (v9.24.1)** instead of `gopkg.in/redis.v3` 3.6.4, last released in 2016
