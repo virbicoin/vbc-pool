@@ -7,12 +7,15 @@ import poolConfig from "@/lib/poolConfig";
 interface ShareEstimatorProps {
   accountRoundShares: number;
   poolRoundShares: number;
+  /** Reward of the block being mined now, in coins */
+  blockReward: number;
   className?: string;
 }
 
 export default function ShareEstimator({
   accountRoundShares,
   poolRoundShares,
+  blockReward,
   className = "",
 }: ShareEstimatorProps) {
   const estimation = useMemo(() => {
@@ -25,7 +28,7 @@ export default function ShareEstimator({
     }
 
     const percentage = (accountRoundShares / poolRoundShares) * 100;
-    const estimatedReward = (accountRoundShares / poolRoundShares) * poolConfig.block.reward;
+    const estimatedReward = (accountRoundShares / poolRoundShares) * blockReward;
     const afterFee = estimatedReward * (1 - poolConfig.pool.fee / 100);
 
     return {
@@ -33,7 +36,7 @@ export default function ShareEstimator({
       estimatedReward,
       afterFee,
     };
-  }, [accountRoundShares, poolRoundShares]);
+  }, [accountRoundShares, poolRoundShares, blockReward]);
 
   if (poolRoundShares <= 0) {
     return null;

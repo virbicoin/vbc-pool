@@ -252,4 +252,24 @@ export function getExpectedReward(height: number): number {
   return reward;
 }
 
+/**
+ * Returns the reward (in coins) of the block the pool is mining now: the schedule read at the
+ * highest height in the answer of /api/stats. The pool lists its nodes there with the height of
+ * the work they hand out, and this app's /api/stats route also gives the highest as
+ * `stats.height`. While the answer has no height (not loaded yet, no node reporting),
+ * `block.reward` from config.json.
+ */
+export function getCurrentReward(
+  statsData:
+    | { stats?: { height?: number | string }; nodes?: { height?: number | string }[] }
+    | null
+    | undefined
+): number {
+  const nodes = Array.isArray(statsData?.nodes) ? statsData.nodes : [];
+  const heights = [statsData?.stats?.height, ...nodes.map((node) => node?.height)]
+    .map(Number)
+    .filter((height) => height > 0);
+  return heights.length > 0 ? getExpectedReward(Math.max(...heights)) : poolConfig.block.reward;
+}
+
 export default poolConfig;

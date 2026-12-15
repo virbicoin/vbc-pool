@@ -4,7 +4,7 @@ import useSWR from "swr";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { formatHashrate } from "@/lib/formatters";
-import { poolConfig, formatCoinAmount } from "@/lib/poolConfig";
+import { poolConfig, formatCoinAmount, getCurrentReward } from "@/lib/poolConfig";
 import { API_BASE_URL } from "@/lib/api";
 import AccountTabs from "@/components/AccountTabs";
 import Countdown from "@/components/Countdown";
@@ -403,6 +403,7 @@ export default function AccountPage() {
           <ShareEstimator
             accountRoundShares={accountRoundShares}
             poolRoundShares={poolRoundShares}
+            blockReward={getCurrentReward(statsData)}
             className="mb-6"
           />
         )}

@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import useSWR from "swr";
 import { BoltIcon, UserGroupIcon, CubeIcon, ClockIcon } from "@heroicons/react/24/outline";
 import { formatHashrate } from "@/lib/formatters";
-import poolConfig from "@/lib/poolConfig";
+import poolConfig, { getCurrentReward } from "@/lib/poolConfig";
 import { API_BASE_URL } from "@/lib/api";
 
 const fetcher = (url: string) => fetch(url).then((res) => res.json());
@@ -107,7 +107,7 @@ export default function PoolStatsWidget({ compact = false, className = "" }: Poo
         <div className="flex items-center justify-between text-xs">
           <span className="text-gray-400">Block Reward</span>
           <span className="text-gray-200 font-medium">
-            {poolConfig.block.reward} {poolConfig.coin.symbol}
+            {getCurrentReward(statsData)} {poolConfig.coin.symbol}
           </span>
         </div>
         <div className="flex items-center justify-between text-xs mt-1">

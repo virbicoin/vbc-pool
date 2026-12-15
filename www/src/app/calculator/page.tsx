@@ -13,7 +13,7 @@ import {
   ChevronDownIcon,
 } from "@heroicons/react/24/outline";
 import { formatHashrate } from "@/lib/formatters";
-import poolConfig from "@/lib/poolConfig";
+import poolConfig, { getCurrentReward } from "@/lib/poolConfig";
 import { API_BASE_URL } from "@/lib/api";
 import { useTranslation } from "@/components/I18nProvider";
 
@@ -454,6 +454,7 @@ export default function CalculatorPage() {
   }, [statsData]);
 
   const poolHashrate = statsData?.hashrate || 0;
+  const blockReward = getCurrentReward(statsData);
 
   // Calculate mining rewards
   const results: CalculatorResult = useMemo(() => {
@@ -478,7 +479,7 @@ export default function CalculatorPage() {
     const expectedBlocksPerDay = blocksPerDay * shareOfNetwork;
 
     // Daily reward
-    const dailyReward = expectedBlocksPerDay * poolConfig.block.reward;
+    const dailyReward = expectedBlocksPerDay * blockReward;
 
     return {
       hourly: dailyReward / 24,
@@ -488,7 +489,7 @@ export default function CalculatorPage() {
       yearly: dailyReward * 365,
       blocksPerDay: expectedBlocksPerDay,
     };
-  }, [hashrateInHs, networkHashrate]);
+  }, [hashrateInHs, networkHashrate, blockReward]);
 
   // Fetch live exchange rates
   useEffect(() => {
@@ -811,7 +812,7 @@ export default function CalculatorPage() {
             <div>
               <p className="text-sm text-gray-400">{t("calculator.blockReward")}</p>
               <p className="text-lg font-semibold text-yellow-400">
-                {poolConfig.block.reward} {coinSymbol}
+                {blockReward} {coinSymbol}
               </p>
             </div>
           </div>

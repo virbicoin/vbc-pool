@@ -3,7 +3,7 @@
 import { useState, useMemo } from "react";
 import useSWR from "swr";
 import { formatHashrate } from "@/lib/formatters";
-import { poolConfig } from "@/lib/poolConfig";
+import { poolConfig, getCurrentReward } from "@/lib/poolConfig";
 import TimeAgo from "@/components/TimeAgo";
 import PoolHealthStatus from "@/components/PoolHealthStatus";
 import { useTranslation } from "@/components/I18nProvider";
@@ -305,7 +305,7 @@ export default function DashboardStats({ stats: _ }: DashboardStatsProps) {
             icon={<GiftIcon className="w-6 h-6 text-red-400" />}
             iconBgColor="bg-red-600/20"
             title={t("calculator.blockReward")}
-            value={`${poolConfig.block.reward} ${poolConfig.coin.symbol}`}
+            value={`${getCurrentReward(data)} ${poolConfig.coin.symbol}`}
             valueColor="text-red-400"
           />
         </div>

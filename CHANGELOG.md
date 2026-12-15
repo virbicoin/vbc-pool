@@ -93,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/PAYOUTS.md` is rewritten for this: the payout under way and its three states, "Transaction Cannot Be Sent", the upgrade and the way back to an older version
 - Tests: a fake node that signs real transactions, a payer stopped at seven points and followed by a new one, two payers and two unlockers at once, the reward vectors through both stages of the unlocker, and `storage/redistest`, a go-redis hook that makes a request fail before or after Redis ran it
 
+#### Website: The Block Reward Follows the Reduction Schedule - December 15, 2026
+
+- **The home page, the calculator and the account page's round estimate read the reward at the height of the block being mined** from `block.reduction.schedule` in `www/config.json` (`getCurrentReward()` in `src/lib/poolConfig.ts`). They used the fixed `block.reward`, so from block 4,200,000 they would have gone on showing 8 VBC instead of 7, and the calculator would have promised 14 % too much. The blocks pages already read the schedule
+  - While `/api/stats` gives no height (not loaded yet, no node reporting), and in a config without a schedule, the value is `block.reward` as before
+  - Display only: what the pool credits and pays does not depend on it
+
 #### Block Solutions: A Block Whose Answer Was Lost Is Recorded From the Node's Chain - December 10, 2026
 
 - **When a block's solution is sent again and the node then answers false, or never answers, the proxy looks up the block at the work's height in that node's chain** (`eth_getBlockByNumber`). When that block's nonce and mix digest are the solution's, an attempt whose answer was lost made the block, and it is recorded as a block candidate, as one the node took. Before, it was credited as a share: Ovbc answers false to a solution whose block is already in its chain, so the block was mined, and its reward went to the pool's account, but with no candidate the unlocker never shared it out to the miners
