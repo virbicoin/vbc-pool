@@ -7,10 +7,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/virbicoin/vbc-pool/storage/redistest"
 )
 
 var r *RedisClient
@@ -95,23 +98,6 @@ func TestGetBalance(t *testing.T) {
 	}
 }
 
-func TestLockPayouts(t *testing.T) {
-	reset()
-
-	if err := r.LockPayouts("x", 1000); err != nil {
-		t.Errorf("Failed to lock payouts: %v", err)
-	}
-	v := r.client.Get(ctx, "test:payments:lock").Val()
-	if v != "x:1000" {
-		t.Errorf("Invalid lock amount: %v", v)
-	}
-
-	err := r.LockPayouts("x", 100)
-	if err == nil {
-		t.Errorf("Must not overwrite lock")
-	}
-}
-
 func TestUnlockPayouts(t *testing.T) {
 	reset()
 
@@ -120,60 +106,244 @@ func TestUnlockPayouts(t *testing.T) {
 	if err := r.UnlockPayouts(); err != nil {
 		t.Errorf("Failed to unlock payouts: %v", err)
 	}
+	if locked, _ := r.IsPayoutsLocked(); locked {
+		t.Errorf("Payouts must be unlocked")
+	}
 }
 
 func TestIsPayoutsLocked(t *testing.T) {
 	reset()
 
-	if err := r.LockPayouts("x", 1000); err != nil {
-		t.Errorf("Failed to lock payouts: %v", err)
-	}
+	r.client.Set(ctx, r.formatKey("payments:lock"), "x:1000", 0)
 	if locked, _ := r.IsPayoutsLocked(); !locked {
 		t.Errorf("Payouts must be locked")
 	}
 }
 
-func TestUpdateBalance(t *testing.T) {
+// accounts sets up the miner x and the pool's totals for the payout tests.
+func accounts() {
 	reset()
+	r.client.HSet(ctx, r.formatKey("miners:x"), map[string]string{"paid": "50", "balance": "1000"})
+	r.client.HSet(ctx, r.formatKey("finances"), map[string]string{"paid": "500", "balance": "10000"})
+}
 
-	r.client.HSet(ctx,
-		r.formatKey("miners:x"),
-		map[string]string{"paid": "50", "balance": "1000"},
-	)
-	r.client.HSet(ctx,
-		r.formatKey("finances"),
-		map[string]string{"paid": "500", "balance": "10000"},
-	)
+func payoutOf250() *Payout {
+	return &Payout{Login: "x", Amount: 250, Nonce: 7, TxHash: "0xabc", Raw: "0xf86b"}
+}
 
-	amount := int64(250)
-	if err := r.UpdateBalance("x", amount); err != nil {
-		t.Errorf("Failed to update balance: %v", err)
+// expectPayoutState checks the miner x, the pool's totals, the lock and the pending row against
+// one of the three states a payout of 250 leaves: "none" (not begun, or cancelled), "pending"
+// (begun) and "paid" (finished).
+func expectPayoutState(t *testing.T, when, state string) {
+	t.Helper()
+	want := map[string][2]map[string]string{
+		"none":    {{"balance": "1000", "paid": "50"}, {"balance": "10000", "paid": "500"}},
+		"pending": {{"balance": "750", "pending": "250", "paid": "50"}, {"balance": "9750", "pending": "250", "paid": "500"}},
+		"paid":    {{"balance": "750", "pending": "0", "paid": "300"}, {"balance": "9750", "pending": "0", "paid": "750"}},
+	}[state]
+	for i, key := range []string{"miners:x", "finances"} {
+		got := r.client.HGetAll(ctx, r.formatKey(key)).Val()
+		for _, field := range []string{"balance", "pending", "paid"} {
+			// a cancelled payout leaves pending at 0, one that never began leaves it out
+			if got[field] != want[i][field] && !(state == "none" && field == "pending" && got[field] == "0") {
+				t.Errorf("%s: %s %s = %q, want %q", when, key, field, got[field], want[i][field])
+			}
+		}
 	}
-	result := r.client.HGetAll(ctx, r.formatKey("miners:x")).Val()
-	if result["pending"] != "250" {
-		t.Error("Must set pending amount")
+	lock, rows := r.client.Get(ctx, r.formatKey("payments:lock")).Val(), r.client.ZRange(ctx, r.formatKey("payments:pending"), 0, -1).Val()
+	record, err := r.GetPayout()
+	if err != nil {
+		t.Fatalf("%s: GetPayout: %v", when, err)
 	}
-	if result["balance"] != "750" {
-		t.Error("Must deduct balance")
+	if state == "pending" {
+		if lock != "x:250" || len(rows) != 1 || rows[0] != "x:250" || record == nil {
+			t.Errorf("%s: lock %q, pending rows %v, record %+v; want the payout of 250 to x under way", when, lock, rows, record)
+		}
+	} else if lock != "" || len(rows) != 0 || record != nil {
+		t.Errorf("%s: lock %q, pending rows %v, record %+v; want no payout under way", when, lock, rows, record)
 	}
-	if result["paid"] != "50" {
-		t.Error("Must not touch paid")
+	all := r.client.ZRange(ctx, r.formatKey("payments:all"), 0, -1).Val()
+	own := r.client.ZRange(ctx, r.formatKey("payments:x"), 0, -1).Val()
+	if state == "paid" {
+		if len(all) != 1 || all[0] != "0xabc:x:250" || len(own) != 1 || own[0] != "0xabc:250" {
+			t.Errorf("%s: payments %v and %v, want the one of 0xabc", when, all, own)
+		}
+	} else if len(all) != 0 || len(own) != 0 {
+		t.Errorf("%s: payments %v and %v, want none", when, all, own)
+	}
+}
+
+func TestBeginPayout(t *testing.T) {
+	accounts()
+	expectPayoutState(t, "before", "none")
+
+	p := payoutOf250()
+	if err := r.BeginPayout(p); err != nil {
+		t.Fatalf("BeginPayout: %v", err)
+	}
+	expectPayoutState(t, "begun", "pending")
+	got, err := r.GetPayout()
+	if err != nil || got == nil {
+		t.Fatalf("GetPayout: %+v, %v", got, err)
+	}
+	if got.Login != "x" || got.Amount != 250 || got.Nonce != 7 || got.TxHash != "0xabc" || got.Raw != "0xf86b" || got.Debited <= 0 || got.Sent != 0 {
+		t.Errorf("The record is %+v, want what was begun, debited now and not sent", got)
 	}
 
-	result = r.client.HGetAll(ctx, r.formatKey("finances")).Val()
-	if result["pending"] != "250" {
-		t.Error("Must set pool pending amount")
+	if err := r.MarkPayoutSent(p); err != nil {
+		t.Fatalf("MarkPayoutSent: %v", err)
 	}
-	if result["balance"] != "9750" {
-		t.Error("Must deduct pool balance")
+	if got, _ := r.GetPayout(); got == nil || got.Sent <= 0 {
+		t.Errorf("The record is %+v, want it marked as sent", got)
 	}
-	if result["paid"] != "500" {
-		t.Error("Must not touch pool paid")
+	expectPayoutState(t, "sent", "pending")
+}
+
+// One payout at a time: a second one is refused while the first is under way, also for another
+// miner, and while payouts are locked by hand or by an older version. It changes nothing.
+func TestBeginPayoutRefusesASecondPayout(t *testing.T) {
+	accounts()
+	r.client.HSet(ctx, r.formatKey("miners:y"), "balance", "400")
+	if err := r.BeginPayout(payoutOf250()); err != nil {
+		t.Fatalf("BeginPayout: %v", err)
+	}
+	for _, second := range []*Payout{
+		{Login: "x", Amount: 250, Nonce: 7, TxHash: "0xabc", Raw: "0xf86b"},
+		{Login: "x", Amount: 100, Nonce: 8, TxHash: "0xdef", Raw: "0xf86c"},
+		{Login: "y", Amount: 400, Nonce: 8, TxHash: "0xdef", Raw: "0xf86c"},
+	} {
+		if err := r.BeginPayout(second); err != ErrPayoutUnderWay {
+			t.Errorf("A second payout (%+v): %v, want ErrPayoutUnderWay", second, err)
+		}
+	}
+	expectPayoutState(t, "after the second", "pending")
+	if got := r.client.HGetAll(ctx, r.formatKey("miners:y")).Val(); got["balance"] != "400" || got["pending"] != "" {
+		t.Errorf("The other miner has %v, want the balance untouched", got)
 	}
 
-	rank := r.client.ZRank(ctx, r.formatKey("payments:pending"), join("x", amount)).Val()
-	if rank != 0 {
-		t.Error("Must add pending payment")
+	accounts()
+	r.client.Set(ctx, r.formatKey("payments:lock"), "z:1", 0)
+	if err := r.BeginPayout(payoutOf250()); err != ErrPayoutUnderWay {
+		t.Errorf("A payout while payouts are locked: %v, want ErrPayoutUnderWay", err)
+	}
+	if got := r.client.HGetAll(ctx, r.formatKey("miners:x")).Val(); got["balance"] != "1000" || got["pending"] != "" {
+		t.Errorf("The miner has %v, want the balance untouched", got)
+	}
+}
+
+// A payout of more than the balance is refused and changes nothing: the balance was paid out
+// meanwhile, by a second payer that runs by mistake.
+func TestBeginPayoutRefusesMoreThanTheBalance(t *testing.T) {
+	for _, login := range []string{"x", "nobody"} {
+		accounts()
+		p := &Payout{Login: login, Amount: 1001, Nonce: 7, TxHash: "0xabc", Raw: "0xf86b"}
+		if err := r.BeginPayout(p); err != ErrBalanceTooSmall {
+			t.Errorf("A payout of 1001 to %s: %v, want ErrBalanceTooSmall", login, err)
+		}
+		expectPayoutState(t, "refused for "+login, "none")
+	}
+	// the whole balance can be paid
+	accounts()
+	if err := r.BeginPayout(&Payout{Login: "x", Amount: 1000, Nonce: 7, TxHash: "0xabc", Raw: "0xf86b"}); err != nil {
+		t.Errorf("A payout of the whole balance: %v", err)
+	}
+	if err := r.BeginPayout(&Payout{Login: "x", Amount: 0, Nonce: 7, TxHash: "0xabc", Raw: "0xf86b"}); err == nil {
+		t.Error("A payout of nothing was begun")
+	}
+}
+
+// A payout is begun whole or not at all, and once: when the request does not reach Redis nothing
+// is debited, and when only the answer is lost the payout is there, with its signed transaction,
+// and cannot be begun again.
+func TestBeginPayoutOnceWhenRedisFails(t *testing.T) {
+	accounts()
+	c := faultyClient(t, &redistest.Faults{Refuse: map[string]int{redistest.Script: 1}})
+	if err := c.BeginPayout(payoutOf250()); err == nil {
+		t.Fatal("BeginPayout that did not reach Redis gave no error")
+	}
+	expectPayoutState(t, "refused", "none")
+
+	c = faultyClient(t, &redistest.Faults{Lose: map[string]int{redistest.Script: 1}})
+	if err := c.BeginPayout(payoutOf250()); err == nil {
+		t.Fatal("BeginPayout whose answer was lost gave no error")
+	}
+	expectPayoutState(t, "answer lost", "pending")
+	if err := c.BeginPayout(payoutOf250()); err != ErrPayoutUnderWay {
+		t.Errorf("BeginPayout again: %v, want ErrPayoutUnderWay", err)
+	}
+	expectPayoutState(t, "begun again", "pending")
+}
+
+// A payout is written as paid once: a second FinishPayout, after an answer that was lost or from a
+// second payer, finds the record gone and changes nothing.
+func TestFinishPayoutOnce(t *testing.T) {
+	accounts()
+	p := payoutOf250()
+	if done, err := r.FinishPayout(p); err != nil || done {
+		t.Fatalf("FinishPayout of a payout that was not begun: done=%v, %v; want it left alone", done, err)
+	}
+	expectPayoutState(t, "not begun", "none")
+
+	if err := r.BeginPayout(p); err != nil {
+		t.Fatalf("BeginPayout: %v", err)
+	}
+	other := &Payout{Login: "x", Amount: 250, Nonce: 7, TxHash: "0xother", Raw: "0xf86b"}
+	if done, err := r.FinishPayout(other); err != nil || done {
+		t.Fatalf("FinishPayout with another transaction: done=%v, %v; want it left alone", done, err)
+	}
+	expectPayoutState(t, "another transaction", "pending")
+
+	c := faultyClient(t, &redistest.Faults{Lose: map[string]int{redistest.Script: 1}})
+	if done, err := c.FinishPayout(p); err == nil || done {
+		t.Fatalf("FinishPayout whose answer was lost: done=%v, %v; want an error", done, err)
+	}
+	expectPayoutState(t, "answer lost", "paid")
+	if done, err := c.FinishPayout(p); err != nil || done {
+		t.Fatalf("FinishPayout again: done=%v, %v; want it left alone", done, err)
+	}
+	expectPayoutState(t, "finished again", "paid")
+	if done, err := r.CancelPayout(p); err != nil || done {
+		t.Fatalf("CancelPayout of a finished payout: done=%v, %v; want it left alone", done, err)
+	}
+	expectPayoutState(t, "cancelled after it was paid", "paid")
+}
+
+// A cancelled payout is credited back once, and cannot be written as paid afterwards.
+func TestCancelPayoutOnce(t *testing.T) {
+	accounts()
+	p := payoutOf250()
+	if err := r.BeginPayout(p); err != nil {
+		t.Fatalf("BeginPayout: %v", err)
+	}
+	c := faultyClient(t, &redistest.Faults{Lose: map[string]int{redistest.Script: 1}})
+	if done, err := c.CancelPayout(p); err == nil || done {
+		t.Fatalf("CancelPayout whose answer was lost: done=%v, %v; want an error", done, err)
+	}
+	expectPayoutState(t, "answer lost", "none")
+	if done, err := c.CancelPayout(p); err != nil || done {
+		t.Fatalf("CancelPayout again: done=%v, %v; want it left alone", done, err)
+	}
+	if done, err := r.FinishPayout(p); err != nil || done {
+		t.Fatalf("FinishPayout of a cancelled payout: done=%v, %v; want it left alone", done, err)
+	}
+	expectPayoutState(t, "after all", "none")
+	if err := r.MarkPayoutSent(p); err != nil {
+		t.Errorf("MarkPayoutSent of a cancelled payout: %v", err)
+	}
+	if got, _ := r.GetPayout(); got != nil {
+		t.Errorf("MarkPayoutSent of a cancelled payout left the record %+v", got)
+	}
+}
+
+// A record that is not whole is an error, not "no payout": the payer must not begin another one.
+func TestGetPayoutThatCannotBeRead(t *testing.T) {
+	reset()
+	if p, err := r.GetPayout(); p != nil || err != nil {
+		t.Fatalf("GetPayout without a record: %+v, %v", p, err)
+	}
+	r.client.HSet(ctx, r.formatKey("payments:sending"), map[string]string{"login": "x", "amount": "250"})
+	if p, err := r.GetPayout(); err == nil {
+		t.Errorf("GetPayout of half a record: %+v, want an error", p)
 	}
 }
 
@@ -222,88 +392,27 @@ func TestRollbackBalance(t *testing.T) {
 	}
 }
 
-func TestWritePayment(t *testing.T) {
-	reset()
-
-	r.client.HSet(ctx,
-		r.formatKey("miners:x"),
-		map[string]string{"paid": "50", "balance": "1000", "pending": "250"},
-	)
-	r.client.HSet(ctx,
-		r.formatKey("finances"),
-		map[string]string{"paid": "500", "balance": "10000", "pending": "250"},
-	)
-
-	amount := int64(250)
-	if err := r.WritePayment("x", "0x0", amount); err != nil {
-		t.Errorf("Failed to write payment: %v", err)
-	}
-	result := r.client.HGetAll(ctx, r.formatKey("miners:x")).Val()
-	if result["pending"] != "0" {
-		t.Error("Must unset pending amount")
-	}
-	if result["balance"] != "1000" {
-		t.Error("Must not touch balance")
-	}
-	if result["paid"] != "300" {
-		t.Error("Must increase paid")
-	}
-
-	result = r.client.HGetAll(ctx, r.formatKey("finances")).Val()
-	if result["pending"] != "0" {
-		t.Error("Must deduct pool pending amount")
-	}
-	if result["balance"] != "10000" {
-		t.Error("Must not touch pool balance")
-	}
-	if result["paid"] != "750" {
-		t.Error("Must increase pool paid")
-	}
-
-	err := r.client.Get(ctx, r.formatKey("payments:lock")).Err()
-	if err != redis.Nil {
-		t.Errorf("Must release lock")
-	}
-
-	err = r.client.ZRank(ctx, r.formatKey("payments:pending"), join("x", amount)).Err()
-	if err != redis.Nil {
-		t.Error("Must remove pending payment")
-	}
-	err = r.client.ZRank(ctx, r.formatKey("payments:all"), join("0x0", "x", amount)).Err()
-	if err == redis.Nil {
-		t.Error("Must add payment to set")
-	}
-	err = r.client.ZRank(ctx, r.formatKey("payments:x"), join("0x0", amount)).Err()
-	if err == redis.Nil {
-		t.Error("Must add payment to set")
-	}
-}
-
 func TestGetPendingPayments(t *testing.T) {
-	reset()
+	accounts()
+	if pending, err := r.GetPendingPayments(); err != nil || len(pending) != 0 {
+		t.Fatalf("Pending payments before any payout: %v, %v", pending, err)
+	}
+	if err := r.BeginPayout(payoutOf250()); err != nil {
+		t.Fatalf("BeginPayout: %v", err)
+	}
+	pending, err := r.GetPendingPayments()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("Pending payments: %v, %v; want the one that was begun", pending, err)
+	}
+	if pending[0].Amount != 250 || pending[0].Address != "x" || pending[0].Timestamp <= 0 {
+		t.Errorf("The pending payment is %+v, want 250 to x with its time", pending[0])
+	}
 
-	r.client.HSet(ctx,
-		r.formatKey("miners:x"),
-		map[string]string{"paid": "100", "balance": "750", "pending": "250"},
-	)
-
-	amount := int64(1000)
-	if err := r.UpdateBalance("x", amount); err != nil {
-		t.Errorf("Failed to update balance: %v", err)
-	}
-	pending := r.GetPendingPayments()
-
-	if len(pending) != 1 {
-		t.Error("Must return pending payment")
-	}
-	if pending[0].Amount != amount {
-		t.Error("Must have corrent amount")
-	}
-	if pending[0].Address != "x" {
-		t.Error("Must have corrent account")
-	}
-	if pending[0].Timestamp <= 0 {
-		t.Error("Must have timestamp")
+	// Redis cannot be asked: an error, not an empty list
+	broken := NewRedisClient(&Config{Endpoint: "127.0.0.1:1"}, prefix)
+	defer broken.client.Close()
+	if pending, err := broken.GetPendingPayments(); err == nil {
+		t.Errorf("Pending payments from a Redis that is not there: %v, want an error", pending)
 	}
 }
 
@@ -480,8 +589,8 @@ func TestBlockMaturity(t *testing.T) {
 	block.Height = 1002
 	block.Hash = "0xhash"
 	block.Reward = new(big.Int).Mul(big.NewInt(5), big.NewInt(1e18))
-	if err := r.WriteImmatureBlock(block, map[string]int64{"x": 2000000000, "y": 2000000000}); err != nil {
-		t.Fatalf("Failed to write immature block: %v", err)
+	if written, err := r.WriteImmatureBlock(block, map[string]int64{"x": 2000000000, "y": 2000000000}); err != nil || !written {
+		t.Fatalf("Failed to write immature block: written=%v, %v", written, err)
 	}
 
 	if n := r.client.ZCard(ctx, r.formatKey("blocks", "candidates")).Val(); n != 0 {
@@ -518,8 +627,8 @@ func TestBlockMaturity(t *testing.T) {
 	}
 
 	b.Reward = new(big.Int).Mul(big.NewInt(5), big.NewInt(1e18))
-	if err := r.WriteMaturedBlock(b, map[string]int64{"x": 2500000000, "y": 2500000000}); err != nil {
-		t.Fatalf("Failed to write matured block: %v", err)
+	if written, err := r.WriteMaturedBlock(b, map[string]int64{"x": 2500000000, "y": 2500000000}); err != nil || !written {
+		t.Fatalf("Failed to write matured block: written=%v, %v", written, err)
 	}
 	if r.client.Exists(ctx, r.formatRound(1002, "0xb")).Val() != 0 {
 		t.Error("Must delete the round's shares")
@@ -565,8 +674,8 @@ func TestWritePendingOrphans(t *testing.T) {
 		t.Fatalf("Candidates = %d, %v; want 1", len(candidates), err)
 	}
 	candidates[0].Orphan = true
-	if err := r.WritePendingOrphans(candidates); err != nil {
-		t.Fatalf("Failed to write pending orphans: %v", err)
+	if moved, err := r.WritePendingOrphans(candidates); err != nil || moved != 1 {
+		t.Fatalf("Failed to write pending orphans: moved=%d, %v", moved, err)
 	}
 	if n := r.client.ZCard(ctx, r.formatKey("blocks", "candidates")).Val(); n != 0 {
 		t.Errorf("Candidates = %d, want 0", n)
@@ -591,8 +700,8 @@ func TestWriteOrphan(t *testing.T) {
 	block := candidates[0]
 	block.Hash = "0xhash"
 	block.Reward = big.NewInt(5000)
-	if err := r.WriteImmatureBlock(block, map[string]int64{"x": 2000000000, "y": 1000000000}); err != nil {
-		t.Fatalf("Failed to write immature block: %v", err)
+	if written, err := r.WriteImmatureBlock(block, map[string]int64{"x": 2000000000, "y": 1000000000}); err != nil || !written {
+		t.Fatalf("Failed to write immature block: written=%v, %v", written, err)
 	}
 	immature, err := r.GetImmatureBlocks(1001)
 	if err != nil || len(immature) != 1 {
@@ -601,8 +710,8 @@ func TestWriteOrphan(t *testing.T) {
 	// A reorganization took the block away while it was immature.
 	orphan := immature[0]
 	orphan.Orphan = true
-	if err := r.WriteOrphan(orphan); err != nil {
-		t.Fatalf("Failed to write orphan: %v", err)
+	if written, err := r.WriteOrphan(orphan); err != nil || !written {
+		t.Fatalf("Failed to write orphan: written=%v, %v", written, err)
 	}
 
 	if r.client.Exists(ctx, r.formatRound(1001, "0xb")).Val() != 0 {
@@ -873,5 +982,364 @@ func TestRedisIsDialedOncePerConnection(t *testing.T) {
 			t.Errorf("%s: %d dial attempts, want 1", name, got)
 		}
 		c.client.Close()
+	}
+}
+
+// faultyClient is a second client on the test's Redis and prefix whose requests fail as f says.
+func faultyClient(t *testing.T, f *redistest.Faults) *RedisClient {
+	t.Helper()
+	c := NewRedisClient(&Config{Endpoint: "127.0.0.1:6379"}, prefix)
+	c.client.AddHook(f)
+	t.Cleanup(func() { c.client.Close() })
+	return c
+}
+
+// writeShares records the shares of writeRound without its block: 100 from x and 300 from y.
+func writeShares(t *testing.T) {
+	t.Helper()
+	if _, err := r.WriteShare("x", "rig1", []string{"0x1", "0x0", "0x0"}, 100, 1001, time.Hour); err != nil {
+		t.Fatalf("Failed to write share: %v", err)
+	}
+	if _, err := r.WriteShare("y", "rig1", []string{"0x2", "0x0", "0x0"}, 300, 1001, time.Hour); err != nil {
+		t.Fatalf("Failed to write share: %v", err)
+	}
+}
+
+var foundBlock = []string{"0xb", "0xpow", "0xmix"}
+
+// A block is written whole or not at all. When Redis is not reached, nothing of it is there: the
+// round goes on, and the solution is not known, so the same block can be written again. It used to
+// be three requests, and a failure after the first left the solution known with no block written.
+func TestWriteBlockThatDoesNotReachRedisLeavesNothing(t *testing.T) {
+	reset()
+	writeShares(t)
+	c := faultyClient(t, &redistest.Faults{Refuse: map[string]int{redistest.Script: 1}})
+
+	if _, err := c.WriteBlock("x", "rig1", foundBlock, 200, 5000, 1001, time.Hour); err == nil {
+		t.Fatal("WriteBlock gave no error for a request that did not reach Redis")
+	}
+	if n := r.client.ZCard(ctx, r.formatKey("blocks", "candidates")).Val(); n != 0 {
+		t.Errorf("Candidates = %d, want 0", n)
+	}
+	current := r.client.HGetAll(ctx, r.formatKey("shares", "roundCurrent")).Val()
+	if want := map[string]string{"x": "100", "y": "300"}; !reflect.DeepEqual(current, want) {
+		t.Errorf("Current round = %v, want %v untouched", current, want)
+	}
+	if v := r.client.HGet(ctx, r.formatKey("stats"), "roundShares").Val(); v != "400" {
+		t.Errorf("Pool round shares = %q, want 400", v)
+	}
+	if v := r.client.HGet(ctx, r.formatKey("miners", "x"), "blocksFound").Val(); v != "" {
+		t.Errorf("Blocks found by x = %q, want none", v)
+	}
+
+	exist, err := c.WriteBlock("x", "rig1", foundBlock, 200, 5000, 1001, time.Hour)
+	if err != nil || exist {
+		t.Fatalf("The same block again: exist=%v err=%v, want it written", exist, err)
+	}
+	candidates, _ := r.GetCandidates(1001)
+	if len(candidates) != 1 || candidates[0].TotalShares != 600 {
+		t.Fatalf("Candidates = %+v, want the block with 600 shares", candidates)
+	}
+}
+
+// When the answer is lost on the way back, the block is there whole, with its candidate. Written
+// again, it is a known solution and changes nothing. The candidate used to be a request of its own
+// after the round was closed: a proxy that stopped in between left a closed round that no block
+// was credited for.
+func TestWriteBlockWhoseAnswerIsLostIsThereOnce(t *testing.T) {
+	reset()
+	writeShares(t)
+	c := faultyClient(t, &redistest.Faults{Lose: map[string]int{redistest.Script: 1}})
+
+	if _, err := c.WriteBlock("x", "rig1", foundBlock, 200, 5000, 1001, time.Hour); err == nil {
+		t.Fatal("WriteBlock gave no error for an answer that was lost")
+	}
+	check := func(when string) {
+		t.Helper()
+		candidates, _ := r.GetCandidates(1001)
+		if len(candidates) != 1 || candidates[0].Nonce != "0xb" || candidates[0].TotalShares != 600 || candidates[0].Difficulty != 5000 {
+			t.Fatalf("%s: candidates = %+v, want the block with 600 shares", when, candidates)
+		}
+		shares, _ := r.GetRoundShares(1001, "0xb")
+		if want := map[string]int64{"x": 300, "y": 300}; !reflect.DeepEqual(shares, want) {
+			t.Errorf("%s: round shares = %v, want %v", when, shares, want)
+		}
+		if r.client.Exists(ctx, r.formatKey("shares", "roundCurrent"), r.formatKey("shares", "roundTotal")).Val() != 0 {
+			t.Errorf("%s: the round is not closed, or its counter is left behind", when)
+		}
+		if v := r.client.HGet(ctx, r.formatKey("miners", "x"), "blocksFound").Val(); v != "1" {
+			t.Errorf("%s: blocks found by x = %q, want 1", when, v)
+		}
+		if v := r.client.ZScore(ctx, r.formatKey("finders"), "x").Val(); v != 1 {
+			t.Errorf("%s: blocks of x in finders = %v, want 1", when, v)
+		}
+	}
+	check("after the lost answer")
+
+	exist, err := c.WriteBlock("x", "rig1", foundBlock, 200, 5000, 1001, time.Hour)
+	if err != nil || !exist {
+		t.Fatalf("The same block again: exist=%v err=%v, want a known solution", exist, err)
+	}
+	check("after writing it again")
+}
+
+// The round's total is exact above 2^53, where a sum in the script's own numbers would not be.
+func TestWriteBlockAddsUpLargeRoundsExactly(t *testing.T) {
+	reset()
+	const big53 = int64(9007199254740993) // 2^53 + 1
+	if _, err := r.WriteShare("y", "rig1", []string{"0x2", "0x0", "0x0"}, big53, 1001, time.Hour); err != nil {
+		t.Fatalf("Failed to write share: %v", err)
+	}
+	if _, err := r.WriteBlock("x", "rig1", foundBlock, big53, 5000, 1001, time.Hour); err != nil {
+		t.Fatalf("Failed to write block: %v", err)
+	}
+	candidates, _ := r.GetCandidates(1001)
+	if len(candidates) != 1 {
+		t.Fatalf("Candidates = %d, want 1", len(candidates))
+	}
+	if got := candidates[0].TotalShares; got != 2*big53 {
+		t.Fatalf("The round's total = %d, want %d", got, 2*big53)
+	}
+}
+
+// immatureRound writes the round of writeRound as an immature block with 2 coins for x and 1 for y,
+// and gives the block as the unlocker reads it back.
+func immatureRound(t *testing.T) *BlockData {
+	t.Helper()
+	writeRound(t)
+	candidates, err := r.GetCandidates(1001)
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("Candidates = %d, %v; want 1", len(candidates), err)
+	}
+	block := candidates[0]
+	block.Hash = "0xhash"
+	block.Reward = new(big.Int).Mul(big.NewInt(3), big.NewInt(1e18))
+	if written, err := r.WriteImmatureBlock(block, map[string]int64{"x": 2000000000, "y": 1000000000}); err != nil || !written {
+		t.Fatalf("Failed to write immature block: written=%v, %v", written, err)
+	}
+	immature, err := r.GetImmatureBlocks(1001)
+	if err != nil || len(immature) != 1 {
+		t.Fatalf("Immature blocks = %d, %v; want 1", len(immature), err)
+	}
+	immature[0].Reward = block.Reward
+	return immature[0]
+}
+
+func expectFields(t *testing.T, when, key string, want map[string]string) {
+	t.Helper()
+	got := r.client.HGetAll(ctx, key).Val()
+	for field, value := range want {
+		if got[field] != value {
+			t.Errorf("%s: %s %s = %q, want %q", when, key, field, got[field], value)
+		}
+	}
+}
+
+// A block that is handed in again is not written again: its round would be credited twice. That
+// is what an unlocker does that reads its list, is restarted after part of it, and reads it again
+// while a second one is at work.
+func TestBlockIsWrittenOnce(t *testing.T) {
+	reset()
+	writeRound(t)
+	candidates, _ := r.GetCandidates(1001)
+	block := candidates[0]
+	block.Hash = "0xhash"
+	block.Reward = new(big.Int).Mul(big.NewInt(3), big.NewInt(1e18))
+	rewards := map[string]int64{"x": 2000000000, "y": 1000000000}
+
+	for i, want := range []bool{true, false} {
+		written, err := r.WriteImmatureBlock(block, rewards)
+		if err != nil || written != want {
+			t.Fatalf("WriteImmatureBlock #%d: written=%v, %v; want %v", i+1, written, err, want)
+		}
+		when := "after immature write #" + strconv.Itoa(i+1)
+		expectFields(t, when, r.formatKey("miners", "x"), map[string]string{"immature": "2000000000"})
+		expectFields(t, when, r.formatKey("miners", "y"), map[string]string{"immature": "1000000000"})
+		expectFields(t, when, r.formatKey("finances"), map[string]string{"immature": "3000000000"})
+	}
+
+	immature, _ := r.GetImmatureBlocks(1001)
+	b := immature[0]
+	b.Reward = block.Reward
+	for i, want := range []bool{true, false} {
+		written, err := r.WriteMaturedBlock(b, rewards)
+		if err != nil || written != want {
+			t.Fatalf("WriteMaturedBlock #%d: written=%v, %v; want %v", i+1, written, err, want)
+		}
+		when := "after matured write #" + strconv.Itoa(i+1)
+		expectFields(t, when, r.formatKey("miners", "x"), map[string]string{"immature": "0", "balance": "2000000000"})
+		expectFields(t, when, r.formatKey("miners", "y"), map[string]string{"immature": "0", "balance": "1000000000"})
+		expectFields(t, when, r.formatKey("finances"), map[string]string{"immature": "0", "balance": "3000000000", "totalMined": "3000000000"})
+		if n := r.client.ZCard(ctx, r.formatKey("blocks", "matured")).Val(); n != 1 {
+			t.Errorf("%s: matured blocks = %d, want 1", when, n)
+		}
+		if n := r.client.ZCard(ctx, r.formatKey("credits", "all")).Val(); n != 1 {
+			t.Errorf("%s: credit log entries = %d, want 1", when, n)
+		}
+	}
+}
+
+func TestOrphanIsWrittenOnce(t *testing.T) {
+	reset()
+	writeRound(t)
+	candidates, _ := r.GetCandidates(1001)
+	candidates[0].Orphan = true
+	for i, want := range []int{1, 0} {
+		moved, err := r.WritePendingOrphans(candidates)
+		if err != nil || moved != want {
+			t.Fatalf("WritePendingOrphans #%d: moved=%d, %v; want %d", i+1, moved, err, want)
+		}
+		if n := r.client.ZCard(ctx, r.formatKey("blocks", "immature")).Val(); n != 1 {
+			t.Errorf("Immature blocks after #%d = %d, want 1", i+1, n)
+		}
+	}
+
+	reset()
+	orphan := immatureRound(t)
+	orphan.Orphan = true
+	for i, want := range []bool{true, false} {
+		written, err := r.WriteOrphan(orphan)
+		if err != nil || written != want {
+			t.Fatalf("WriteOrphan #%d: written=%v, %v; want %v", i+1, written, err, want)
+		}
+		when := "after orphan write #" + strconv.Itoa(i+1)
+		expectFields(t, when, r.formatKey("miners", "x"), map[string]string{"immature": "0", "balance": ""})
+		expectFields(t, when, r.formatKey("finances"), map[string]string{"immature": "0", "balance": ""})
+		if n := r.client.ZCard(ctx, r.formatKey("blocks", "matured")).Val(); n != 1 {
+			t.Errorf("%s: matured blocks = %d, want 1", when, n)
+		}
+	}
+}
+
+// The unlocker stops when a write fails. When only the answer was lost, the block was written, and
+// handing it in again after the restart must not credit it once more.
+func TestBlockWrittenBehindALostAnswerIsNotWrittenAgain(t *testing.T) {
+	reset()
+	writeRound(t)
+	candidates, _ := r.GetCandidates(1001)
+	block := candidates[0]
+	block.Hash = "0xhash"
+	block.Reward = new(big.Int).Mul(big.NewInt(3), big.NewInt(1e18))
+	rewards := map[string]int64{"x": 2000000000, "y": 1000000000}
+
+	c := faultyClient(t, &redistest.Faults{Lose: map[string]int{redistest.Exec: 1}})
+	if written, err := c.WriteImmatureBlock(block, rewards); err == nil || written {
+		t.Fatalf("WriteImmatureBlock with a lost answer: written=%v, %v; want an error", written, err)
+	}
+	if written, err := c.WriteImmatureBlock(block, rewards); err != nil || written {
+		t.Fatalf("WriteImmatureBlock again: written=%v, %v; want it left alone", written, err)
+	}
+	expectFields(t, "immature", r.formatKey("miners", "x"), map[string]string{"immature": "2000000000"})
+	expectFields(t, "immature", r.formatKey("finances"), map[string]string{"immature": "3000000000"})
+
+	immature, _ := r.GetImmatureBlocks(1001)
+	if len(immature) != 1 {
+		t.Fatalf("Immature blocks = %d, want 1", len(immature))
+	}
+	b := immature[0]
+	b.Reward = block.Reward
+	c = faultyClient(t, &redistest.Faults{Lose: map[string]int{redistest.Exec: 1}})
+	if written, err := c.WriteMaturedBlock(b, rewards); err == nil || written {
+		t.Fatalf("WriteMaturedBlock with a lost answer: written=%v, %v; want an error", written, err)
+	}
+	if written, err := c.WriteMaturedBlock(b, rewards); err != nil || written {
+		t.Fatalf("WriteMaturedBlock again: written=%v, %v; want it left alone", written, err)
+	}
+	expectFields(t, "matured", r.formatKey("miners", "x"), map[string]string{"immature": "0", "balance": "2000000000"})
+	expectFields(t, "matured", r.formatKey("miners", "y"), map[string]string{"immature": "0", "balance": "1000000000"})
+	expectFields(t, "matured", r.formatKey("finances"), map[string]string{"immature": "0", "balance": "3000000000", "totalMined": "3000000000"})
+}
+
+// A write that does not reach Redis leaves the block where it was, to be written in the next round.
+func TestBlockWriteThatDoesNotReachRedisLeavesTheBlock(t *testing.T) {
+	reset()
+	b := immatureRound(t)
+	rewards := map[string]int64{"x": 2000000000, "y": 1000000000}
+	c := faultyClient(t, &redistest.Faults{Refuse: map[string]int{redistest.Exec: 1}})
+	if written, err := c.WriteMaturedBlock(b, rewards); err == nil || written {
+		t.Fatalf("WriteMaturedBlock that did not reach Redis: written=%v, %v; want an error", written, err)
+	}
+	expectFields(t, "refused", r.formatKey("miners", "x"), map[string]string{"immature": "2000000000", "balance": ""})
+	if n := r.client.ZCard(ctx, r.formatKey("blocks", "immature")).Val(); n != 1 {
+		t.Fatalf("Immature blocks = %d, want the block still there", n)
+	}
+	if written, err := c.WriteMaturedBlock(b, rewards); err != nil || !written {
+		t.Fatalf("WriteMaturedBlock again: written=%v, %v; want it written", written, err)
+	}
+	expectFields(t, "written", r.formatKey("miners", "x"), map[string]string{"immature": "0", "balance": "2000000000"})
+}
+
+// A proxy adds a found block to the candidates between the unlocker's look at its candidate and its
+// write. Redis drops that write, and the unlocker takes the look again and writes.
+func TestBlockWriteIsTriedAgainWhenTheListChanges(t *testing.T) {
+	reset()
+	writeRound(t)
+	candidates, _ := r.GetCandidates(1001)
+	block := candidates[0]
+	block.Hash = "0xhash"
+	block.Reward = new(big.Int).Mul(big.NewInt(3), big.NewInt(1e18))
+
+	f := &redistest.Faults{Before: func() {
+		r.client.ZAdd(ctx, r.formatKey("blocks", "candidates"), redis.Z{Score: 1005, Member: "0xc:0xpow2:0xmix2:1:5000:10"})
+	}}
+	c := faultyClient(t, f)
+	written, err := c.WriteImmatureBlock(block, map[string]int64{"x": 2000000000, "y": 1000000000})
+	if err != nil || !written {
+		t.Fatalf("WriteImmatureBlock: written=%v, %v; want it written at the second try", written, err)
+	}
+	if sent := f.Sent(redistest.Exec); sent != 2 {
+		t.Fatalf("the transaction was sent %d times, want 2: dropped once, then written", sent)
+	}
+	expectFields(t, "after", r.formatKey("miners", "x"), map[string]string{"immature": "2000000000"})
+	expectFields(t, "after", r.formatKey("finances"), map[string]string{"immature": "3000000000"})
+	left := r.client.ZRange(ctx, r.formatKey("blocks", "candidates"), 0, -1).Val()
+	if len(left) != 1 || !strings.HasPrefix(left[0], "0xc:") {
+		t.Errorf("Candidates = %v, want only the block that was added meanwhile", left)
+	}
+}
+
+// Two unlockers that read the same immature block and write it at the same moment credit it once.
+func TestTwoUnlockersCreditABlockOnce(t *testing.T) {
+	second := NewRedisClient(&Config{Endpoint: "127.0.0.1:6379"}, prefix)
+	defer second.client.Close()
+	rewards := map[string]int64{"x": 2000000000, "y": 1000000000}
+
+	for round := 0; round < 40; round++ {
+		reset()
+		b := immatureRound(t)
+		copyOfB := *b
+
+		var wg sync.WaitGroup
+		results := make([]bool, 2)
+		errs := make([]error, 2)
+		start := make(chan struct{})
+		for i, client := range []*RedisClient{r, second} {
+			block := b
+			if i == 1 {
+				block = &copyOfB
+			}
+			wg.Add(1)
+			go func(i int, client *RedisClient, block *BlockData) {
+				defer wg.Done()
+				<-start
+				results[i], errs[i] = client.WriteMaturedBlock(block, rewards)
+			}(i, client, block)
+		}
+		close(start)
+		wg.Wait()
+
+		if errs[0] != nil || errs[1] != nil {
+			t.Fatalf("round %d: errors %v, %v", round, errs[0], errs[1])
+		}
+		if results[0] == results[1] {
+			t.Fatalf("round %d: written by both or by neither (%v, %v)", round, results[0], results[1])
+		}
+		when := "round " + strconv.Itoa(round)
+		expectFields(t, when, r.formatKey("miners", "x"), map[string]string{"immature": "0", "balance": "2000000000"})
+		expectFields(t, when, r.formatKey("miners", "y"), map[string]string{"immature": "0", "balance": "1000000000"})
+		expectFields(t, when, r.formatKey("finances"), map[string]string{"immature": "0", "balance": "3000000000", "totalMined": "3000000000"})
+		if t.Failed() {
+			return
+		}
 	}
 }

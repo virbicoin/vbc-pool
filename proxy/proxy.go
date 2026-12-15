@@ -21,7 +21,11 @@ import (
 )
 
 type ProxyServer struct {
-	config             *Config
+	config *Config
+	// templateMu lets one refresh of the block template run at a time. A refresh reads the
+	// template, asks the node and stores a new one; two of them at once (the timer's and the one
+	// after a found block) could store the older work last and drop the newer from the backlog.
+	templateMu         sync.Mutex
 	blockTemplate      atomic.Value
 	upstream           int32
 	upstreams          []*rpc.RPCClient

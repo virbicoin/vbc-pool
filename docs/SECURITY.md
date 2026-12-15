@@ -505,6 +505,10 @@ A payee that fails the check is skipped and logged. Its balance stays in Redis a
 
 A payout waits for its transaction to be mined for at most `payouts.receiptTimeout` (30 minutes if left out). Without the limit, one transaction the network had dropped kept the module waiting until it was restarted and no miner was paid in the meantime. See "Transaction Didn't Confirm" in [PAYOUTS.md](PAYOUTS.md).
 
+#### One Signed Transaction per Payout
+
+The node signs a payout's transfer (`eth_signTransaction`), and the module checks what was signed (sender, receiver, amount, nonce, no data) before the miner is debited. The debit, the payout lock and the signed transaction are written to Redis in one step. After that the module only hands that one transaction to the node (`eth_sendRawTransaction`), also after a restart, so a debit is never paid with two transactions. `RESOLVE_PAYOUT=1` credits back only a payout whose transaction can no longer be mined. See [PAYOUTS.md](PAYOUTS.md).
+
 #### HTTP Server Timeouts
 
 The HTTP mining endpoint (`proxy/proxy.go`) and the API (`api/server.go`) close connections that stall:

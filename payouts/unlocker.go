@@ -286,15 +286,14 @@ func (u *BlockUnlocker) unlockPendingBlocks() {
 	}
 	log.Printf("Immature %v blocks, %v uncles, %v orphans", result.blocks, result.uncles, result.orphans)
 
-	err = u.backend.WritePendingOrphans(result.orphanedBlocks)
+	moved, err := u.backend.WritePendingOrphans(result.orphanedBlocks)
 	if err != nil {
 		u.halt = true
 		u.lastFail = err
 		log.Printf("Failed to insert orphaned blocks into backend: %v", err)
 		return
-	} else {
-		log.Printf("Inserted %v orphaned blocks to backend", result.orphans)
 	}
+	log.Printf("Inserted %v orphaned blocks to backend", moved)
 
 	totalRevenue := new(big.Rat)
 	totalMinersProfit := new(big.Rat)
@@ -308,12 +307,16 @@ func (u *BlockUnlocker) unlockPendingBlocks() {
 			log.Printf("Failed to calculate rewards for round %v: %v", block.RoundKey(), err)
 			return
 		}
-		err = u.backend.WriteImmatureBlock(block, roundRewards)
+		written, err := u.backend.WriteImmatureBlock(block, roundRewards)
 		if err != nil {
 			u.halt = true
 			u.lastFail = err
 			log.Printf("Failed to credit rewards for round %v: %v", block.RoundKey(), err)
 			return
+		}
+		if !written {
+			log.Printf("Round %v is no longer among the candidates: it was written before, and is not credited again", block.RoundKey())
+			continue
 		}
 		totalRevenue.Add(totalRevenue, revenue)
 		totalMinersProfit.Add(totalMinersProfit, minersProfit)
@@ -374,16 +377,20 @@ func (u *BlockUnlocker) unlockAndCreditMiners() {
 	}
 	log.Printf("Unlocked %v blocks, %v uncles, %v orphans", result.blocks, result.uncles, result.orphans)
 
+	orphaned := 0
 	for _, block := range result.orphanedBlocks {
-		err = u.backend.WriteOrphan(block)
+		written, err := u.backend.WriteOrphan(block)
 		if err != nil {
 			u.halt = true
 			u.lastFail = err
 			log.Printf("Failed to insert orphaned block into backend: %v", err)
 			return
 		}
+		if written {
+			orphaned++
+		}
 	}
-	log.Printf("Inserted %v orphaned blocks to backend", result.orphans)
+	log.Printf("Inserted %v orphaned blocks to backend", orphaned)
 
 	totalRevenue := new(big.Rat)
 	totalMinersProfit := new(big.Rat)
@@ -397,12 +404,16 @@ func (u *BlockUnlocker) unlockAndCreditMiners() {
 			log.Printf("Failed to calculate rewards for round %v: %v", block.RoundKey(), err)
 			return
 		}
-		err = u.backend.WriteMaturedBlock(block, roundRewards)
+		written, err := u.backend.WriteMaturedBlock(block, roundRewards)
 		if err != nil {
 			u.halt = true
 			u.lastFail = err
 			log.Printf("Failed to credit rewards for round %v: %v", block.RoundKey(), err)
 			return
+		}
+		if !written {
+			log.Printf("Round %v is no longer among the immature blocks: it was written before, and is not credited again", block.RoundKey())
+			continue
 		}
 		totalRevenue.Add(totalRevenue, revenue)
 		totalMinersProfit.Add(totalMinersProfit, minersProfit)

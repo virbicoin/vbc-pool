@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/virbicoin/vbc-pool/rpc"
+	"github.com/virbicoin/vbc-pool/storage/redistest"
 )
 
 // roundSharesOf is what the proxy has credited to the current round so far.
@@ -237,5 +239,116 @@ func TestABlockTheNodeDoesNotTakeIsCreditedAsAShare(t *testing.T) {
 		if got := roundSharesOf(t, s, prefix); got != shareDiff {
 			t.Errorf("%s: round shares %d, want the share's difficulty %d", c.name, got, shareDiff)
 		}
+	}
+}
+
+// quickBlockRecords shortens the pause between two attempts to record a block for one test.
+func quickBlockRecords(t *testing.T) {
+	pause := blockRecordPause
+	blockRecordPause = time.Millisecond
+	t.Cleanup(func() { blockRecordPause = pause })
+}
+
+// A block the node took is recorded once, with its round, however the first writes to Redis go: one
+// that does not reach Redis is written again, and one whose answer was lost is found there at the
+// next attempt and left alone. The miner is answered that the share is valid, and the node is not
+// sent the block again. The record used to be written once: a block whose write failed was credited
+// to no one.
+func TestAFoundBlockIsRecordedOnceWhileRedisFails(t *testing.T) {
+	quickBlockRecords(t)
+	shareDiff := mainnetBlocks[1].difficulty.Int64()
+	for _, c := range []struct {
+		name         string
+		refuse, lose int
+		writes       int
+	}{
+		{"two writes do not reach Redis", 2, 0, 3},
+		{"the answer of the write is lost", 0, 1, 2},
+		{"a write does not reach Redis and the answer of the next is lost", 1, 1, 3},
+	} {
+		s, _, high, node, prefix := testCappedProxy(t)
+		faults := &redistest.Faults{Refuse: map[string]int{redistest.Script: c.refuse}, Lose: map[string]int{redistest.Script: c.lose}}
+		s.backend.Client().AddHook(faults)
+
+		if resp := submitOverStratum(t, s, high); resp.Result != true || resp.Error != nil {
+			t.Fatalf("%s: the block's solution answered %+v, want true", c.name, resp)
+		}
+		if got := faults.Sent(redistest.Script); got != c.writes {
+			t.Errorf("%s: the block was written %d times, want %d", c.name, got, c.writes)
+		}
+		if got := node.count("eth_submitWork"); got != 1 {
+			t.Errorf("%s: the node was sent the block %d times, want 1", c.name, got)
+		}
+		candidates, err := s.backend.GetCandidates(30001)
+		if err != nil || len(candidates) != 1 {
+			t.Fatalf("%s: %d block candidates (%v), want 1", c.name, len(candidates), err)
+		}
+		if got := candidates[0].TotalShares; got != shareDiff {
+			t.Errorf("%s: the block's round has %d shares, want the finder's %d once", c.name, got, shareDiff)
+		}
+		if got := roundSharesOf(t, s, prefix); got != 0 {
+			t.Errorf("%s: round shares %d, want none after the block", c.name, got)
+		}
+		found, _ := s.backend.Client().HGet(context.Background(), prefix+":miners:"+testLogin, "blocksFound").Result()
+		if found != "1" {
+			t.Errorf("%s: the miner has found %q blocks, want 1", c.name, found)
+		}
+	}
+}
+
+// When Redis takes no write until the window is over, the miner is still answered (the share was
+// valid) and no block is recorded.
+func TestAFoundBlockThatRedisNeverTakesIsNotRecorded(t *testing.T) {
+	quickBlockRecords(t)
+	window := blockRecordWindow
+	blockRecordWindow = 20 * time.Millisecond
+	t.Cleanup(func() { blockRecordWindow = window })
+
+	s, _, high, _, prefix := testCappedProxy(t)
+	faults := &redistest.Faults{Refuse: map[string]int{redistest.Script: 1 << 30}}
+	s.backend.Client().AddHook(faults)
+	if resp := submitOverStratum(t, s, high); resp.Result != true || resp.Error != nil {
+		t.Fatalf("the block's solution answered %+v, want true", resp)
+	}
+	if got := faults.Sent(redistest.Script); got < 2 {
+		t.Errorf("the block was written %d times, want more than one attempt within the window", got)
+	}
+	if got := blockCandidatesOf(t, s, prefix); got != 0 {
+		t.Errorf("%d block candidates, want none", got)
+	}
+}
+
+// The block is recorded before the proxy reads the new work: the node has the block, and a proxy that
+// stops in between would leave it credited to no one. It used to read the work first.
+func TestAFoundBlockIsRecordedBeforeTheNewWorkIsRead(t *testing.T) {
+	s, _, high, node, prefix := testCappedProxy(t)
+	node.Lock()
+	node.holdWork = 1
+	node.release = make(chan struct{})
+	node.Unlock()
+
+	c := dialStratum(t, s, high)
+	if resp := c.call(t, "eth_submitLogin", testLogin); resp.Result != true {
+		t.Fatalf("login: %+v", resp)
+	}
+	req, _ := json.Marshal(map[string]interface{}{"id": 1, "method": "eth_submitWork", "params": mainnetShare()})
+	if _, err := c.conn.Write(append(req, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	// the proxy is reading the new work, and the node keeps its answer back
+	for deadline := time.Now().Add(10 * time.Second); node.count("eth_getWork") == 0; {
+		if time.Now().After(deadline) {
+			close(node.release)
+			t.Fatal("the proxy did not ask for new work after the block")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	recorded := blockCandidatesOf(t, s, prefix)
+	close(node.release)
+	if recorded != 1 {
+		t.Errorf("%d block candidates while the new work was being read, want the block recorded by then", recorded)
+	}
+	if resp := c.read(t); resp.Result != true || resp.Error != nil {
+		t.Errorf("the block's solution answered %+v, want true", resp)
 	}
 }

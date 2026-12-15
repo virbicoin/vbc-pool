@@ -11,6 +11,9 @@ VBC Pool — VirBiCoin (VBC) ネットワーク向けのオープンソースマ
 - **バックエンド**: Go 1.26+（`go.mod` は `go 1.26.0` / `toolchain go1.26.4`）
 - **Redis クライアント**: `github.com/redis/go-redis/v9`（2026-12 に `gopkg.in/redis.v3` から移行。再送なし・応答待ちの時間切れなし・接続の試行は 1 回・RESP2 を `storage.NewRedisClient` で固定している。理由はそこのコメント）
   - `redis.sentinel` を設定すると、`endpoint` の代わりに Redis Sentinel が示す主へつなぎ、フェイルオーバーに付いていく（`storage/sentinel.go`、README の「Redis with a standby (Sentinel)」）。その試験は自前の `redis-server` と Sentinel を起動する。CI は `redis-tools` を入れ、CI で `redis-server` が無いと飛ばさずに失敗にしている
+  - 支払い・計上・見つけたブロックの記録は「途中で止まっても、2 つ同時に動いても、二重にも欠けにもならない」形にしてある（2026-12-15）: 支払いは 署名 → 記録（`payments:sending`）→ 送信 → 確定 の順で、各段は Lua スクリプト 1 本（`storage/redis.go` の `BeginPayout`・`FinishPayout`・`CancelPayout`）。unlocker の書き込みは `writeBlockOnce`（一覧にまだあるときだけ書く）、見つけたブロックは `WriteBlock` のスクリプト 1 本。これらに書き込みを足すときは同じスクリプト／取引の中に入れる（外に置くと、その間で止まったときに片方だけ残る）
+  - `storage/redistest` は試験専用（Redis への要求を「届く前」「実行のあと」に失敗させる go-redis のフック）。本体のコードから import しない
+  - Go の試験は実物の Redis（`make redis-start`、127.0.0.1:6379）を使う。CI は `redis:7`
 - **フロントエンド**: Next.js 16（App Router）, React 19, TypeScript 5
 - **データストア**: Redis
 - **ブロックチェーン接続**: go-virbicoin (Gvbc) JSON-RPC

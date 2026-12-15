@@ -514,9 +514,13 @@ then `CONFIG REWRITE`); connections that are already open stay logged in. A repl
 ### Notes
 
 * Unlocking and payouts are sequential, 1st tx go, 2nd waiting for 1st to confirm and so on. You can disable that in code. Carefully read `docs/PAYOUTS.md`.
-* A payout tx that is not mined within `receiptTimeout` (30 minutes by default) ends the payout round instead of blocking it for ever. The payment stays recorded as paid. The next rounds look that tx up first and send nothing while the node holds it unmined; the payees that are left are paid in the first round after it is mined. If the node drops it, payouts halt, as its payee was debited but not paid: see "Transaction Didn't Confirm" in `docs/PAYOUTS.md`.
+* A payout is one signed transaction, kept in Redis from the debit until it is mined. A payouts module that stops at any point, or is started again, goes on with that transaction: nobody is paid twice and no payment is lost. A payment is written as paid once its tx is mined.
+* A payout tx that is not mined within `receiptTimeout` (30 minutes by default) ends the payout round instead of blocking it for ever. The next rounds look that tx up first, hand it to the node again if the node dropped it, and pay nobody until it is mined; the payees that are left are paid in the first round after. See "Transaction Didn't Confirm" in `docs/PAYOUTS.md`.
+* `RESOLVE_PAYOUT=1` settles a payout under way by its transaction in the chain: it credits back only a payout whose tx can no longer be mined.
 * A payee whose login is not a valid address (or is the zero address) is skipped and logged; nothing is sent, locked or debited for it.
-* The unlocker retries in its next round when it cannot read the chain height, its block lists or blocks from the node (for example while Redis or the node restarts). It still **halts on bad block data or a failed write**, and **payouts halt on backend or node RPC errors during a payment** (a failed read of the pool balance before a payment ends the round instead, and the next round tries again). In that case check everything and restart.
+* The unlocker retries in its next round when it cannot read the chain height, its block lists or blocks from the node (for example while Redis or the node restarts). It still **halts on bad block data or a failed write**: check everything and restart it. Started again, it credits no round a second time.
+* **Payouts halt when the pool account holds too little for a payment.** An error of Redis or of the node during a payment ends the round instead, and the next round goes on from what is in Redis.
+* Run one unlocker and one payouts process. A second one of either credits and pays nothing twice, but the two get in each other's way.
 * You must restart module if you see errors with the word *suspended*.
 * Don't run payouts and unlocker modules as part of mining node. Create separate configs for both, launch independently and make sure you have a single instance of each module running.
 * If `poolFeeAddress` is not specified all pool profit will remain on coinbase address. If it specified, make sure to periodically send some dust back required for payments.

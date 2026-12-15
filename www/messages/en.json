@@ -108,6 +108,7 @@
     "immatureBalanceDesc": "Awaiting blocks to mature",
     "pendingBalance": "Pending Balance",
     "pendingBalanceDesc": "Ready for next payout",
+    "payoutInProgress": "Payout in progress: {amount}",
     "totalPaid": "Total Paid",
     "totalPaidDesc": "{count} payouts",
     "hashrate": "Hashrate & Workers",

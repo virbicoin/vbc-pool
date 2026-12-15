@@ -108,6 +108,7 @@
     "immatureBalanceDesc": "ブロックの成熟を待機中",
     "pendingBalance": "保留残高",
     "pendingBalanceDesc": "次の支払い準備完了",
+    "payoutInProgress": "支払い処理中: {amount}",
     "totalPaid": "総支払額",
     "totalPaidDesc": "{count}回の支払い",
     "hashrate": "ハッシュレート＆ワーカー",

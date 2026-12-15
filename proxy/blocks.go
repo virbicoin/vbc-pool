@@ -48,6 +48,9 @@ func (b Block) MixDigest() common.Hash   { return b.mixDigest }
 func (b Block) NumberU64() uint64        { return b.number }
 
 func (s *ProxyServer) fetchBlockTemplate() {
+	s.templateMu.Lock()
+	defer s.templateMu.Unlock()
+
 	rpc := s.rpc()
 	t := s.currentBlockTemplate()
 	reply, err := rpc.GetWork()

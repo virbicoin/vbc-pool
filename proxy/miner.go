@@ -139,6 +139,35 @@ func blockInChain(node *rpc.RPCClient, params []string, height uint64, start tim
 	}
 }
 
+// The record of a block the node took is written to Redis again while Redis gives an error or no
+// answer, blockRecordPause apart and with no new attempt after blockRecordWindow: the block is in
+// the chain, and until its record is written nobody is credited for it. Redis writes the record
+// whole or not at all and leaves a record that is there alone, so an attempt after one whose answer
+// was lost finds the block known and adds nothing. It used to be written once, and a block whose
+// write failed was credited to no one.
+var (
+	blockRecordPause  = time.Second
+	blockRecordWindow = 30 * time.Second
+)
+
+// recordBlock writes the block the node took of login's solution of the work h, with the round it
+// ends. It gives whether the solution was known before (the miner sent it twice).
+func (s *ProxyServer) recordBlock(login, id string, params []string, shareDiff int64, h heightDiffPair) (bool, error) {
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		exist, err := s.backend.WriteBlock(login, id, params, shareDiff, h.diff.Int64(), h.height, s.hashrateExpiration)
+		if err == nil {
+			// known at a later attempt: an earlier one wrote it, and only its answer was lost
+			return exist && attempt == 1, nil
+		}
+		if time.Since(start) >= blockRecordWindow {
+			return false, err
+		}
+		log.Printf("Failed to record block %d found by %v (%v): writing it again", h.height, login, err)
+		time.Sleep(blockRecordPause)
+	}
+}
+
 // processShare checks a share against the share difficulty of the miner's port p for the work it
 // solves (the port's, or the block's when that is lower), and records it with that difficulty. A
 // share that also solves the block goes to the node, and is recorded as a block when the node takes
@@ -184,13 +213,15 @@ func (s *ProxyServer) processShare(login, id, ip string, p *port, t *BlockTempla
 		case !ok:
 			log.Printf("Block rejected at height %v for %v (credited as a share)", h.height, hashNoNonce)
 		default:
+			// The record first: the node has the block, and until this is written nobody is
+			// credited for it. The new work comes after it (the refresh timer asks for it too).
+			exist, err := s.recordBlock(login, id, params, shareDiff, h)
 			s.fetchBlockTemplate()
-			exist, err := s.backend.WriteBlock(login, id, params, shareDiff, h.diff.Int64(), h.height, s.hashrateExpiration)
 			if exist {
 				return true, false
 			}
 			if err != nil {
-				log.Println("Failed to insert block candidate into backend:", err)
+				log.Printf("Block %d found by %v@%v is in the chain and NOT recorded (%v): nobody is credited for it, and its round goes on. Nonce %s, seal hash %s, mix digest %s", h.height, login, ip, err, nonceHex, hashNoNonce, mixDigest)
 			} else {
 				log.Printf("Inserted block %v to backend", h.height)
 			}

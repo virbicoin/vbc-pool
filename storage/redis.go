@@ -95,14 +95,14 @@ func NewRedisClient(cfg *Config, prefix string) *RedisClient {
 		PoolSize: cfg.PoolSize,
 		// Three settings keep what redis.v3, the client this one replaced, did.
 		// A command is sent once. go-redis sends it again after a lost reply,
-		// and when the first one had reached Redis, a transaction would run
-		// twice (a share, a credit or a payment counted twice), the share check
-		// would call a valid share a duplicate, and the payout lock would find
-		// the lock it had just taken. A command waits for its reply however long
-		// it takes. go-redis gives up after 5 seconds, and a WriteBlock that gave
-		// up after its transaction ran would leave the found block out of the
-		// candidates, credited to nobody. And it speaks RESP2, which every Redis
-		// version speaks.
+		// and when the first one had reached Redis, a share would be counted
+		// twice and the share check would call a valid share a duplicate. (The
+		// writes of found blocks, credits and payouts do not depend on this:
+		// sent again, they find what the first one wrote and change nothing.)
+		// A command waits for its reply however long it takes, where go-redis
+		// gives up after 5 seconds: a write that was given up may have run, and
+		// its caller cannot tell. And it speaks RESP2, which every Redis version
+		// speaks.
 		MaxRetries:   -1,
 		ReadTimeout:  -1,
 		WriteTimeout: -1,
@@ -238,43 +238,88 @@ func (r *RedisClient) WriteShare(login, id string, params []string, diff int64, 
 	return false, err
 }
 
-func (r *RedisClient) WriteBlock(login, id string, params []string, diff, roundDiff int64, height uint64, window time.Duration) (bool, error) {
-	exist, err := r.checkPoWExist(height, params)
-	if err != nil {
-		return false, err
-	}
-	// Duplicate share, (nonce, powHash, mixDigest) pair exist
-	if exist {
-		return true, nil
-	}
+// writeBlockScript records a found block in one step: the check that its solution is new, the
+// finder's share, the end of the round and the block's entry in the candidates. It answers 1, or 0
+// for a solution it already knows, which changes nothing.
+//
+// These used to be three requests: the check, a transaction that closed the round, and the entry in
+// the candidates. A proxy that stopped between the last two, or lost Redis there, left a round that
+// was closed with no block to credit it to: the block's reward stayed in the pool's account and
+// nobody was credited. After a lost reply the block could not be written again either, because
+// the check already knew its solution.
+//
+// The round's total is added up by Redis itself (INCRBY on a counter that the script removes again),
+// not by Lua, whose numbers are floating point and exact only up to 2^53.
+//
+// KEYS: 1 pow, 2 shares:roundCurrent, 3 the round's shares, 4 hashrate, 5 hashrate:<login>,
+// 6 miners:<login>, 7 stats, 8 finders, 9 blocks:candidates, 10 the counter.
+// ARGV: 1 height, 2 the bound below which known solutions are swept, 3 nonce:powHash:mixDigest,
+// 4 login, 5 the share's difficulty, 6 the entry in hashrate, 7 the entry in hashrate:<login>,
+// 8 the lifetime of hashrate:<login> in seconds, 9 the time, 10 the block's difficulty.
+var writeBlockScript = redis.NewScript(`
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[2])
+if redis.call('ZADD', KEYS[1], ARGV[1], ARGV[3]) == 0 then
+	return 0
+end
+redis.call('HINCRBY', KEYS[2], ARGV[4], ARGV[5])
+redis.call('ZADD', KEYS[4], ARGV[9], ARGV[6])
+redis.call('ZADD', KEYS[5], ARGV[9], ARGV[7])
+redis.call('EXPIRE', KEYS[5], ARGV[8])
+redis.call('HSET', KEYS[6], 'lastShare', ARGV[9])
+redis.call('HSET', KEYS[7], 'lastBlockFound', ARGV[9])
+redis.call('HDEL', KEYS[7], 'roundShares')
+redis.call('ZINCRBY', KEYS[8], 1, ARGV[4])
+redis.call('HINCRBY', KEYS[6], 'blocksFound', 1)
+redis.call('RENAME', KEYS[2], KEYS[3])
+redis.call('DEL', KEYS[10])
+for _, shares in ipairs(redis.call('HVALS', KEYS[3])) do
+	if string.find(shares, '^%d+$') then
+		redis.call('INCRBY', KEYS[10], shares)
+	end
+end
+local total = redis.call('GET', KEYS[10]) or '0'
+redis.call('DEL', KEYS[10])
+redis.call('ZADD', KEYS[9], ARGV[1], ARGV[3] .. ':' .. ARGV[9] .. ':' .. ARGV[10] .. ':' .. total)
+return 1
+`)
 
+// WriteBlock records a block that the node took: the finder's share, the end of the round and the
+// candidate that the unlocker credits the round to, all or nothing (writeBlockScript). It tells
+// whether the solution was already known, in which case nothing is written. So after an error the
+// same block can be written again: when the first try did reach Redis, the second finds the
+// solution known.
+func (r *RedisClient) WriteBlock(login, id string, params []string, diff, roundDiff int64, height uint64, window time.Duration) (bool, error) {
 	ms := util.MakeTimestamp()
 	ts := ms / 1000
-
-	cmds, err := r.client.TxPipelined(ctx, func(tx redis.Pipeliner) error {
-		r.writeShare(tx, ms, ts, login, id, diff, window)
-		tx.HSet(ctx, r.formatKey("stats"), "lastBlockFound", strconv.FormatInt(ts, 10))
-		tx.HDel(ctx, r.formatKey("stats"), "roundShares")
-		tx.ZIncrBy(ctx, r.formatKey("finders"), 1, login)
-		tx.HIncrBy(ctx, r.formatKey("miners", login), "blocksFound", 1)
-		tx.Rename(ctx, r.formatKey("shares", "roundCurrent"), r.formatRound(int64(height), params[0]))
-		tx.HGetAll(ctx, r.formatRound(int64(height), params[0]))
-		return nil
-	})
+	keys := []string{
+		r.formatKey("pow"),
+		r.formatKey("shares", "roundCurrent"),
+		r.formatRound(int64(height), params[0]),
+		r.formatKey("hashrate"),
+		r.formatKey("hashrate", login),
+		r.formatKey("miners", login),
+		r.formatKey("stats"),
+		r.formatKey("finders"),
+		r.formatKey("blocks", "candidates"),
+		r.formatKey("shares", "roundTotal"),
+	}
+	written, err := writeBlockScript.Run(ctx, r.client, keys,
+		strconv.FormatUint(height, 10), fmt.Sprint("(", height-8), strings.Join(params, ":"),
+		login, diff, join(diff, login, id, ms), join(diff, id, ms), expireSeconds(window), ts, roundDiff,
+	).Int()
 	if err != nil {
 		return false, err
-	} else {
-		sharesMap, _ := cmds[10].(*redis.MapStringStringCmd).Result()
-		totalShares := int64(0)
-		for _, v := range sharesMap {
-			n, _ := strconv.ParseInt(v, 10, 64)
-			totalShares += n
-		}
-		hashHex := strings.Join(params, ":")
-		s := join(hashHex, ts, roundDiff, totalShares)
-		cmd := r.client.ZAdd(ctx, r.formatKey("blocks", "candidates"), redis.Z{Score: float64(height), Member: s})
-		return false, cmd.Err()
 	}
+	return written == 0, nil
+}
+
+// expireSeconds is the lifetime the client's Expire sends for d: whole seconds, and one second for
+// anything shorter that is not zero.
+func expireSeconds(d time.Duration) int64 {
+	if d > 0 && d < time.Second {
+		return 1
+	}
+	return int64(d / time.Second)
 }
 
 func (r *RedisClient) writeShare(tx redis.Pipeliner, ms, ts int64, login, id string, diff int64, expire time.Duration) {
@@ -392,15 +437,6 @@ func (r *RedisClient) GetBalance(login string) (int64, error) {
 	return cmd.Int64()
 }
 
-func (r *RedisClient) LockPayouts(login string, amount int64) error {
-	key := r.formatKey("payments", "lock")
-	result := r.client.SetNX(ctx, key, join(login, amount), 0).Val()
-	if !result {
-		return fmt.Errorf("Unable to acquire lock '%s'", key)
-	}
-	return nil
-}
-
 func (r *RedisClient) UnlockPayouts() error {
 	key := r.formatKey("payments", "lock")
 	_, err := r.client.Del(ctx, key).Result()
@@ -424,36 +460,203 @@ type PendingPayment struct {
 	Address   string `json:"login"`
 }
 
-func (r *RedisClient) GetPendingPayments() []*PendingPayment {
-	raw := r.client.ZRevRangeWithScores(ctx, r.formatKey("payments", "pending"), 0, -1)
+// GetPendingPayments lists the payments that were debited and are not written as paid. An error
+// used to read as an empty list, that is as "nothing is pending".
+func (r *RedisClient) GetPendingPayments() ([]*PendingPayment, error) {
+	raw, err := r.client.ZRevRangeWithScores(ctx, r.formatKey("payments", "pending"), 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
 	var result []*PendingPayment
-	for _, v := range raw.Val() {
+	for _, v := range raw {
 		// timestamp -> "address:amount"
 		payment := PendingPayment{}
 		payment.Timestamp = int64(v.Score)
 		fields := strings.Split(v.Member.(string), ":")
 		payment.Address = fields[0]
-		payment.Amount, _ = strconv.ParseInt(fields[1], 10, 64)
+		if len(fields) > 1 {
+			payment.Amount, _ = strconv.ParseInt(fields[1], 10, 64)
+		}
 		result = append(result, &payment)
 	}
-	return result
+	return result, nil
 }
 
-// Deduct miner's balance for payment
-func (r *RedisClient) UpdateBalance(login string, amount int64) error {
+// Payout is the payout that is under way. There is one at a time: the next one begins when this one
+// is finished (its transaction is mined) or cancelled.
+type Payout struct {
+	Login  string
+	Amount int64  // in Shannon
+	Nonce  uint64 // of the pool account, in the signed transaction
+	TxHash string
+	Raw    string // the signed transaction, as a node takes it
+	// When the balance was debited, and when a node last took the transaction (0 until one has), in
+	// Unix seconds.
+	Debited int64
+	Sent    int64
+}
+
+func (p *Payout) pendingRow() string {
+	return join(p.Login, p.Amount)
+}
+
+// A payout is written in steps, each of them one script that Redis runs whole or not at all:
+//
+//	BeginPayout   balance -> pending, with the signed transaction, before anything is sent
+//	FinishPayout  pending -> paid, when the transaction is mined
+//	CancelPayout  pending -> balance, when the transaction can never be mined
+//
+// In between, the record under payments:sending says what was signed for whom, so a payer that
+// starts in the middle goes on with that same transaction: sent twice, it is still one transfer.
+// The debit used to be three writes (lock, balance, paid) with the transaction sent in between,
+// and a payer that stopped there left a debit without knowing whether a transaction went out.
+//
+// payments:lock and the row in payments:pending are kept as they were, for the pages and for an
+// older version of the payer, which does not start while it finds them.
+var (
+	// KEYS: lock, the miner, finances, pending payments, the record
+	// ARGV: login, amount, time, nonce, tx hash, signed transaction
+	beginPayoutScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('EXISTS', KEYS[5]) == 1 then
+	return 0
+end
+if redis.call('HINCRBY', KEYS[2], 'balance', '-' .. ARGV[2]) < 0 then
+	redis.call('HINCRBY', KEYS[2], 'balance', ARGV[2])
+	return -1
+end
+redis.call('SET', KEYS[1], ARGV[1] .. ':' .. ARGV[2])
+redis.call('HINCRBY', KEYS[2], 'pending', ARGV[2])
+redis.call('HINCRBY', KEYS[3], 'balance', '-' .. ARGV[2])
+redis.call('HINCRBY', KEYS[3], 'pending', ARGV[2])
+redis.call('ZADD', KEYS[4], ARGV[3], ARGV[1] .. ':' .. ARGV[2])
+redis.call('HMSET', KEYS[5], 'login', ARGV[1], 'amount', ARGV[2], 'nonce', ARGV[4], 'tx', ARGV[5], 'raw', ARGV[6], 'debited', ARGV[3])
+return 1
+`)
+
+	// samePayout leaves a script when the record is not the payout it was called for: it was
+	// finished or cancelled before.
+	samePayout = `
+if redis.call('HGET', KEYS[1], 'tx') ~= ARGV[3] or redis.call('HGET', KEYS[1], 'login') ~= ARGV[1] or redis.call('HGET', KEYS[1], 'amount') ~= ARGV[2] then
+	return 0
+end
+`
+
+	// KEYS: the record; ARGV: login, amount, tx hash, time
+	markPayoutSentScript = redis.NewScript(samePayout + `
+redis.call('HSET', KEYS[1], 'sent', ARGV[4])
+return 1
+`)
+
+	// KEYS: the record, the miner, finances, pending payments, lock, all payments, the miner's payments
+	// ARGV: login, amount, tx hash, time
+	finishPayoutScript = redis.NewScript(samePayout + `
+redis.call('HINCRBY', KEYS[2], 'pending', '-' .. ARGV[2])
+redis.call('HINCRBY', KEYS[2], 'paid', ARGV[2])
+redis.call('HINCRBY', KEYS[3], 'pending', '-' .. ARGV[2])
+redis.call('HINCRBY', KEYS[3], 'paid', ARGV[2])
+redis.call('ZADD', KEYS[6], ARGV[4], ARGV[3] .. ':' .. ARGV[1] .. ':' .. ARGV[2])
+redis.call('ZADD', KEYS[7], ARGV[4], ARGV[3] .. ':' .. ARGV[2])
+redis.call('ZREM', KEYS[4], ARGV[1] .. ':' .. ARGV[2])
+redis.call('DEL', KEYS[1], KEYS[5])
+return 1
+`)
+
+	// KEYS: the record, the miner, finances, pending payments, lock
+	// ARGV: login, amount, tx hash
+	cancelPayoutScript = redis.NewScript(samePayout + `
+redis.call('HINCRBY', KEYS[2], 'balance', ARGV[2])
+redis.call('HINCRBY', KEYS[2], 'pending', '-' .. ARGV[2])
+redis.call('HINCRBY', KEYS[3], 'balance', ARGV[2])
+redis.call('HINCRBY', KEYS[3], 'pending', '-' .. ARGV[2])
+redis.call('ZREM', KEYS[4], ARGV[1] .. ':' .. ARGV[2])
+redis.call('DEL', KEYS[1], KEYS[5])
+return 1
+`)
+)
+
+var (
+	// ErrPayoutUnderWay: a payout is recorded as under way, or payouts are locked.
+	ErrPayoutUnderWay = errors.New("a payout is under way, or payouts are locked")
+	// ErrBalanceTooSmall: the miner's balance does not cover the payout.
+	ErrBalanceTooSmall = errors.New("the balance is smaller than the payout")
+)
+
+func (r *RedisClient) payoutKeys(p *Payout) []string {
+	return []string{
+		r.formatKey("payments", "sending"), r.formatKey("miners", p.Login), r.formatKey("finances"),
+		r.formatKey("payments", "pending"), r.formatKey("payments", "lock"),
+		r.formatKey("payments", "all"), r.formatKey("payments", p.Login),
+	}
+}
+
+// BeginPayout moves p.Amount from the miner's balance to pending, locks payouts and keeps the signed
+// transaction. It refuses with ErrPayoutUnderWay while another payout is recorded or payouts are
+// locked, and with ErrBalanceTooSmall when the balance does not cover the amount, so a second payer
+// that runs by mistake cannot debit a miner again.
+func (r *RedisClient) BeginPayout(p *Payout) error {
+	if p.Amount <= 0 {
+		return fmt.Errorf("a payout of %d Shannon", p.Amount)
+	}
+	p.Debited = util.MakeTimestamp() / 1000
+	keys := r.payoutKeys(p)
+	result, err := beginPayoutScript.Run(ctx, r.client, []string{keys[4], keys[1], keys[2], keys[3], keys[0]},
+		p.Login, p.Amount, p.Debited, p.Nonce, p.TxHash, p.Raw).Int()
+	switch {
+	case err != nil:
+		return err
+	case result == 0:
+		return ErrPayoutUnderWay
+	case result < 0:
+		return ErrBalanceTooSmall
+	}
+	return nil
+}
+
+// GetPayout gives the payout that is under way, or nil.
+func (r *RedisClient) GetPayout() (*Payout, error) {
+	fields, err := r.client.HGetAll(ctx, r.formatKey("payments", "sending")).Result()
+	if err != nil || len(fields) == 0 {
+		return nil, err
+	}
+	p := &Payout{Login: fields["login"], TxHash: fields["tx"], Raw: fields["raw"]}
+	var errAmount, errNonce, errDebited error
+	p.Amount, errAmount = strconv.ParseInt(fields["amount"], 10, 64)
+	p.Nonce, errNonce = strconv.ParseUint(fields["nonce"], 10, 64)
+	p.Debited, errDebited = strconv.ParseInt(fields["debited"], 10, 64)
+	if sent, ok := fields["sent"]; ok {
+		p.Sent, _ = strconv.ParseInt(sent, 10, 64)
+	}
+	if p.Login == "" || p.TxHash == "" || p.Raw == "" || p.Amount <= 0 || errAmount != nil || errNonce != nil || errDebited != nil {
+		return nil, fmt.Errorf("the record of the payout under way cannot be read: %d fields, login %q, amount %q, nonce %q, tx %q",
+			len(fields), fields["login"], fields["amount"], fields["nonce"], fields["tx"])
+	}
+	return p, nil
+}
+
+// MarkPayoutSent notes that a node has taken the payout's transaction now.
+func (r *RedisClient) MarkPayoutSent(p *Payout) error {
+	p.Sent = util.MakeTimestamp() / 1000
+	return markPayoutSentScript.Run(ctx, r.client, r.payoutKeys(p)[:1], p.Login, p.Amount, p.TxHash, p.Sent).Err()
+}
+
+// FinishPayout writes the payout as paid: pending becomes paid, the payment is listed, and payouts
+// are unlocked. It tells whether it did: not when the record is no longer this payout, which was
+// finished or cancelled before, so a payout is written as paid once however often this is called.
+func (r *RedisClient) FinishPayout(p *Payout) (bool, error) {
 	ts := util.MakeTimestamp() / 1000
-
-	_, err := r.client.TxPipelined(ctx, func(tx redis.Pipeliner) error {
-		tx.HIncrBy(ctx, r.formatKey("miners", login), "balance", (amount * -1))
-		tx.HIncrBy(ctx, r.formatKey("miners", login), "pending", amount)
-		tx.HIncrBy(ctx, r.formatKey("finances"), "balance", (amount * -1))
-		tx.HIncrBy(ctx, r.formatKey("finances"), "pending", amount)
-		tx.ZAdd(ctx, r.formatKey("payments", "pending"), redis.Z{Score: float64(ts), Member: join(login, amount)})
-		return nil
-	})
-	return err
+	done, err := finishPayoutScript.Run(ctx, r.client, r.payoutKeys(p), p.Login, p.Amount, p.TxHash, ts).Int()
+	return done == 1, err
 }
 
+// CancelPayout gives the payout's amount back to the miner's balance and unlocks payouts, for a
+// transaction that can never be mined. It tells whether it did, as FinishPayout does.
+func (r *RedisClient) CancelPayout(p *Payout) (bool, error) {
+	done, err := cancelPayoutScript.Run(ctx, r.client, r.payoutKeys(p)[:5], p.Login, p.Amount, p.TxHash).Int()
+	return done == 1, err
+}
+
+// RollbackBalance credits a pending payment of an older version back, which left no record of a
+// transaction (see CancelPayout for the others).
 func (r *RedisClient) RollbackBalance(login string, amount int64) error {
 	_, err := r.client.TxPipelined(ctx, func(tx redis.Pipeliner) error {
 		tx.HIncrBy(ctx, r.formatKey("miners", login), "balance", amount)
@@ -466,51 +669,83 @@ func (r *RedisClient) RollbackBalance(login string, amount int64) error {
 	return err
 }
 
-func (r *RedisClient) WritePayment(login, txHash string, amount int64) error {
-	ts := util.MakeTimestamp() / 1000
+// maxBlockWriteAttempts is how often a write that depends on a block's entry is tried when the list
+// of blocks changes between the look at the entry and the write: a proxy adds a found block to the
+// candidates, or a second unlocker moves a block on.
+const maxBlockWriteAttempts = 5
 
-	_, err := r.client.TxPipelined(ctx, func(tx redis.Pipeliner) error {
-		tx.HIncrBy(ctx, r.formatKey("miners", login), "pending", (amount * -1))
-		tx.HIncrBy(ctx, r.formatKey("miners", login), "paid", amount)
-		tx.HIncrBy(ctx, r.formatKey("finances"), "pending", (amount * -1))
-		tx.HIncrBy(ctx, r.formatKey("finances"), "paid", amount)
-		tx.ZAdd(ctx, r.formatKey("payments", "all"), redis.Z{Score: float64(ts), Member: join(txHash, login, amount)})
-		tx.ZAdd(ctx, r.formatKey("payments", login), redis.Z{Score: float64(ts), Member: join(txHash, amount)})
-		tx.ZRem(ctx, r.formatKey("payments", "pending"), join(login, amount))
-		tx.Del(ctx, r.formatKey("payments", "lock"))
-		return nil
-	})
-	return err
-}
-
-func (r *RedisClient) WriteImmatureBlock(block *BlockData, roundRewards map[string]int64) error {
-	_, err := r.client.TxPipelined(ctx, func(tx redis.Pipeliner) error {
-		r.writeImmatureBlock(tx, block)
-		total := int64(0)
-		for login, amount := range roundRewards {
-			total += amount
-			tx.HIncrBy(ctx, r.formatKey("miners", login), "immature", amount)
-			tx.HSetNX(ctx, r.formatKey("credits", "immature", block.Height, block.Hash), login, strconv.FormatInt(amount, 10))
+// writeBlockOnce runs a transaction only while member is still in the sorted set list, and tells
+// whether it ran. A block's entry in its list (candidates, immature) is the record that it is still
+// to be written; the transaction removes it together with what it credits, so a block is credited
+// once however often it is handed in: after a restart in the middle of a round, after an answer
+// that was lost on the way back, and when a second unlocker runs by mistake. It used to be
+// written, and its round credited, each time.
+//
+// The look at the entry and the transaction see the same state: Redis drops the transaction when
+// the list or one of the keys in watch has changed in between, and the look is taken again. fill
+// reads what the transaction needs and gives its commands.
+func (r *RedisClient) writeBlockOnce(list, member string, watch []string, fill func(w *redis.Tx) (func(tx redis.Pipeliner), error)) (bool, error) {
+	keys := append([]string{list}, watch...)
+	for attempt := 1; ; attempt++ {
+		written := false
+		err := r.client.Watch(ctx, func(w *redis.Tx) error {
+			err := w.ZScore(ctx, list, member).Err()
+			if errors.Is(err, redis.Nil) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			commands, err := fill(w)
+			if err != nil {
+				return err
+			}
+			_, err = w.TxPipelined(ctx, func(tx redis.Pipeliner) error {
+				commands(tx)
+				return nil
+			})
+			written = err == nil
+			return err
+		}, keys...)
+		if errors.Is(err, redis.TxFailedErr) && attempt < maxBlockWriteAttempts {
+			continue
 		}
-		tx.HIncrBy(ctx, r.formatKey("finances"), "immature", total)
-		return nil
-	})
-	return err
+		return written, err
+	}
 }
 
-func (r *RedisClient) WriteMaturedBlock(block *BlockData, roundRewards map[string]int64) error {
+// WriteImmatureBlock moves a candidate to the immature blocks and credits its round as immature. It
+// tells whether it did: not when the candidate is no longer there (see writeBlockOnce).
+func (r *RedisClient) WriteImmatureBlock(block *BlockData, roundRewards map[string]int64) (bool, error) {
+	return r.writeBlockOnce(r.formatKey("blocks", "candidates"), block.candidateKey, nil, func(w *redis.Tx) (func(redis.Pipeliner), error) {
+		return func(tx redis.Pipeliner) {
+			r.writeImmatureBlock(tx, block)
+			total := int64(0)
+			for login, amount := range roundRewards {
+				total += amount
+				tx.HIncrBy(ctx, r.formatKey("miners", login), "immature", amount)
+				tx.HSetNX(ctx, r.formatKey("credits", "immature", block.Height, block.Hash), login, strconv.FormatInt(amount, 10))
+			}
+			tx.HIncrBy(ctx, r.formatKey("finances"), "immature", total)
+		}, nil
+	})
+}
+
+// WriteMaturedBlock moves an immature block to the matured ones, takes back what its round was
+// credited as immature and credits the round's rewards to the balances. It tells whether it did:
+// not when the block is no longer immature (see writeBlockOnce).
+func (r *RedisClient) WriteMaturedBlock(block *BlockData, roundRewards map[string]int64) (bool, error) {
 	creditKey := r.formatKey("credits", "immature", block.RoundHeight, block.Hash)
-	return r.client.Watch(ctx, func(w *redis.Tx) error {
+	return r.writeBlockOnce(r.formatKey("blocks", "immature"), block.immatureKey, []string{creditKey}, func(w *redis.Tx) (func(redis.Pipeliner), error) {
 		// Must decrement immatures using existing log entry
 		immatureCredits, err := w.HGetAll(ctx, creditKey).Result()
 		if err != nil {
-			return err
+			return nil, err
 		}
-
 		ts := util.MakeTimestamp() / 1000
 		value := join(block.Hash, ts, block.Reward)
 
-		_, err = w.TxPipelined(ctx, func(tx redis.Pipeliner) error {
+		return func(tx redis.Pipeliner) {
 			r.writeMaturedBlock(tx, block)
 			tx.ZAdd(ctx, r.formatKey("credits", "all"), redis.Z{Score: float64(block.Height), Member: value})
 
@@ -536,22 +771,22 @@ func (r *RedisClient) WriteMaturedBlock(block *BlockData, roundRewards map[strin
 			tx.HSet(ctx, r.formatKey("finances"), "lastCreditHeight", strconv.FormatInt(block.Height, 10))
 			tx.HSet(ctx, r.formatKey("finances"), "lastCreditHash", block.Hash)
 			tx.HIncrBy(ctx, r.formatKey("finances"), "totalMined", block.RewardInShannon())
-			return nil
-		})
-		return err
-	}, creditKey)
+		}, nil
+	})
 }
 
-func (r *RedisClient) WriteOrphan(block *BlockData) error {
+// WriteOrphan moves an immature block that is not in the chain to the matured ones as an orphan and
+// takes back what its round was credited as immature. It tells whether it did: not when the block
+// is no longer immature (see writeBlockOnce).
+func (r *RedisClient) WriteOrphan(block *BlockData) (bool, error) {
 	creditKey := r.formatKey("credits", "immature", block.RoundHeight, block.Hash)
-	return r.client.Watch(ctx, func(w *redis.Tx) error {
+	return r.writeBlockOnce(r.formatKey("blocks", "immature"), block.immatureKey, []string{creditKey}, func(w *redis.Tx) (func(redis.Pipeliner), error) {
 		// Must decrement immatures using existing log entry
 		immatureCredits, err := w.HGetAll(ctx, creditKey).Result()
 		if err != nil {
-			return err
+			return nil, err
 		}
-
-		_, err = w.TxPipelined(ctx, func(tx redis.Pipeliner) error {
+		return func(tx redis.Pipeliner) {
 			r.writeMaturedBlock(tx, block)
 
 			// Decrement immature balances
@@ -563,20 +798,29 @@ func (r *RedisClient) WriteOrphan(block *BlockData) error {
 			}
 			tx.Del(ctx, creditKey)
 			tx.HIncrBy(ctx, r.formatKey("finances"), "immature", (totalImmature * -1))
-			return nil
-		})
-		return err
-	}, creditKey)
+		}, nil
+	})
 }
 
-func (r *RedisClient) WritePendingOrphans(blocks []*BlockData) error {
-	_, err := r.client.TxPipelined(ctx, func(tx redis.Pipeliner) error {
-		for _, block := range blocks {
-			r.writeImmatureBlock(tx, block)
+// WritePendingOrphans moves the candidates that are not in the chain to the immature blocks, as
+// orphans to look at once more when they are deep enough. It gives how many it moved: a candidate
+// that is no longer there is left out (see writeBlockOnce).
+func (r *RedisClient) WritePendingOrphans(blocks []*BlockData) (int, error) {
+	moved := 0
+	for _, block := range blocks {
+		written, err := r.writeBlockOnce(r.formatKey("blocks", "candidates"), block.candidateKey, nil, func(w *redis.Tx) (func(redis.Pipeliner), error) {
+			return func(tx redis.Pipeliner) {
+				r.writeImmatureBlock(tx, block)
+			}, nil
+		})
+		if err != nil {
+			return moved, err
 		}
-		return nil
-	})
-	return err
+		if written {
+			moved++
+		}
+	}
+	return moved, nil
 }
 
 func (r *RedisClient) writeImmatureBlock(tx redis.Pipeliner, block *BlockData) {

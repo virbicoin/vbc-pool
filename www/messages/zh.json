@@ -108,6 +108,7 @@
     "immatureBalanceDesc": "等待区块成熟",
     "pendingBalance": "待支付余额",
     "pendingBalanceDesc": "准备下次支付",
+    "payoutInProgress": "支付处理中：{amount}",
     "totalPaid": "已支付总额",
     "totalPaidDesc": "{count}次支付",
     "hashrate": "算力与工人",

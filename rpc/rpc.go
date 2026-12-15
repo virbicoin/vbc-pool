@@ -291,6 +291,71 @@ func (r *RPCClient) SendTransaction(from, to, gas, gasPrice, value string, autoG
 	return reply, err
 }
 
+// call asks the node and reads the result into reply. A node that answers without a result (null)
+// gives an error, not an empty reply.
+func (r *RPCClient) call(method string, params interface{}, reply interface{}) error {
+	rpcResp, err := r.doPost(r.Url, method, params)
+	if err != nil {
+		return err
+	}
+	if rpcResp.Result == nil || string(*rpcResp.Result) == "null" {
+		return fmt.Errorf("%s answered without a result", method)
+	}
+	return json.Unmarshal(*rpcResp.Result, reply)
+}
+
+// GetTransactionCount tells how many transactions address has sent as of block ("latest", "pending"
+// or a block number in hex): the nonce of its next transaction there.
+func (r *RPCClient) GetTransactionCount(address, block string) (uint64, error) {
+	var reply string
+	if err := r.call("eth_getTransactionCount", []string{address, block}, &reply); err != nil {
+		return 0, err
+	}
+	return hexutil.DecodeUint64(reply)
+}
+
+// GasPrice is the gas price the node would give a transaction it sends itself.
+func (r *RPCClient) GasPrice() (*big.Int, error) {
+	var reply string
+	if err := r.call("eth_gasPrice", []string{}, &reply); err != nil {
+		return nil, err
+	}
+	return hexutil.DecodeBig(reply)
+}
+
+// EstimateGas is the gas the node finds a transfer of value (in Wei, hex) from from to to needs.
+func (r *RPCClient) EstimateGas(from, to, value string) (uint64, error) {
+	var reply string
+	params := map[string]string{"from": from, "to": to, "value": value}
+	if err := r.call("eth_estimateGas", []interface{}{params}, &reply); err != nil {
+		return 0, err
+	}
+	return hexutil.DecodeUint64(reply)
+}
+
+// SignTransaction has the node sign a transfer with the key of from, which has to be unlocked there,
+// and gives the signed transaction. Nothing is sent. The amounts are hex quantities.
+func (r *RPCClient) SignTransaction(from, to, gas, gasPrice, value, nonce string) (string, error) {
+	params := map[string]string{"from": from, "to": to, "gas": gas, "gasPrice": gasPrice, "value": value, "nonce": nonce}
+	var reply struct {
+		Raw string `json:"raw"`
+	}
+	if err := r.call("eth_signTransaction", []interface{}{params}, &reply); err != nil {
+		return "", err
+	}
+	if len(reply.Raw) <= 2 {
+		return "", errors.New("eth_signTransaction answered without a signed transaction")
+	}
+	return reply.Raw, nil
+}
+
+// SendRawTransaction hands a signed transaction to the node and gives the hash the node answers.
+func (r *RPCClient) SendRawTransaction(raw string) (string, error) {
+	var reply string
+	err := r.call("eth_sendRawTransaction", []string{raw}, &reply)
+	return reply, err
+}
+
 func (r *RPCClient) doPost(url string, method string, params interface{}) (*JSONRpcResp, error) {
 	jsonReq := map[string]interface{}{"jsonrpc": "2.0", "method": method, "params": params, "id": 0}
 	data, err := json.Marshal(jsonReq)

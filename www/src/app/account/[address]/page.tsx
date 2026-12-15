@@ -301,7 +301,14 @@ export default function AccountPage() {
               iconBgColor="bg-green-600/20"
               title={t("account.pendingBalance")}
               value={formatCoinAmount(stats.balance)}
-              subtext={t("account.pendingBalanceDesc")}
+              subtext={
+                stats.pending > 0
+                  ? t("account.payoutInProgress").replace(
+                      "{amount}",
+                      formatCoinAmount(stats.pending)
+                    )
+                  : t("account.pendingBalanceDesc")
+              }
             />
             <StatCard
               icon={<BanknotesIcon className="w-6 h-6 text-cyan-400" />}

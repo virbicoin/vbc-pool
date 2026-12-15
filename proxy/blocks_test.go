@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/virbicoin/vbc-pool/rpc"
 )
@@ -22,6 +23,9 @@ import (
 // with their answer lost (as for failSubmits), and it turns the same solution down afterwards, as Ovbc
 // does for a block already in its chain. The next importLag reads of that height answer null, as from
 // a node that has not imported the block yet.
+//
+// The next holdWork answers to eth_getWork are kept back, with the work of that moment, until release
+// is closed: a refresh that is still on its way while the node already has newer work.
 type fakeNode struct {
 	sync.Mutex
 	work         []string
@@ -31,6 +35,8 @@ type fakeNode struct {
 	chain        map[string]map[string]interface{}
 	loseAnswers  int
 	importLag    int
+	holdWork     int
+	release      chan struct{}
 }
 
 func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +56,12 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch req.Method {
 	case "eth_getWork":
 		result = n.work
+		if n.holdWork > 0 {
+			n.holdWork--
+			n.Unlock()
+			<-n.release
+			n.Lock()
+		}
 	case "eth_getBlockByNumber":
 		height := fmt.Sprint(req.Params[0])
 		if len(n.work) > 3 && height == n.work[3] && n.importLag > 0 {
@@ -185,5 +197,48 @@ func TestFetchBlockTemplateKeepsTheTemplateWhenTheWorkIsMalformed(t *testing.T) 
 	}
 	if got := node.count("eth_getBlockByNumber(pending)"); got != 1 {
 		t.Fatalf("the pending block was asked %d times, want 1", got)
+	}
+}
+
+// Two refreshes at once, the timer's and the one after a found block: the one that asked the node
+// first must not store its older work over the newer one, and the older work stays in the backlog.
+func TestFetchBlockTemplateRefreshesOneAtATime(t *testing.T) {
+	node := &fakeNode{calls: map[string]int{}, release: make(chan struct{}), holdWork: 1}
+	node.setWork(headerA, seed, target, "0x11")
+	s := testProxy(t, node)
+
+	first := make(chan struct{})
+	go func() {
+		s.fetchBlockTemplate()
+		close(first)
+	}()
+	// the first refresh has asked for work, and its answer (work A) is on its way
+	for deadline := time.Now().Add(5 * time.Second); node.count("eth_getWork") < 1; {
+		if time.Now().After(deadline) {
+			t.Fatal("the first refresh did not ask the node for work")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	node.setWork(headerB, seed, target, "0x12")
+	second := make(chan struct{})
+	go func() {
+		s.fetchBlockTemplate()
+		close(second)
+	}()
+	// time for the second refresh to get ahead, if nothing keeps it back
+	time.Sleep(200 * time.Millisecond)
+	if got := node.count("eth_getWork"); got != 1 {
+		t.Errorf("eth_getWork asked %d times while the first refresh was still running, want 1", got)
+	}
+	close(node.release)
+	<-first
+	<-second
+
+	tpl := s.currentBlockTemplate()
+	if tpl == nil || tpl.Header != headerB || tpl.Height != 0x12 {
+		t.Fatalf("template %+v, want the newer work (header B at 18)", tpl)
+	}
+	if pair, ok := tpl.headers[headerA]; !ok || pair.height != 0x11 {
+		t.Fatalf("backlog %+v, want header A at 17 kept for shares still on their way", tpl.headers)
 	}
 }
