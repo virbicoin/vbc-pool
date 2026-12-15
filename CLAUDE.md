@@ -68,6 +68,7 @@ VirBiCoin エコシステムは以下のリポジトリで構成されていま�
 ### 依存関係
 
 - **go-virbicoin** と **open-virbicoin**: 同じ VirBiCoin ネットワーク（chainId 329）の 2 つのクライアント実装（Gvbc は Go、Ovbc は Rust）。報酬・フォークブロックなどコンセンサスに関わる変更は必ず両方に同時に入れる
+- **採掘報酬の式は Gvbc と同じに保つ**: `payouts/unlocker.go` の `getConstReward`・`getRewardForUncle`・`getUncleReward` は Gvbc の `accumulateRewards` と同じ結果でなければならない（違うと採掘者への配分がずれる）。`payouts/quiche_vectors_test.go` が共通ベクトル `payouts/testdata/quiche_reward_vectors.json`（Quiche = 4,200,000 の前後、アンクル 0〜2 個と境目をまたぐアンクル。go-virbicoin・open-virbicoin・vbc-explorer の試験と同じファイルで、sha256 を固定している）を `handleBlock`・`handleUncle` に通して wei まで比べ、画面の設定の見本 `www/config.json.virbicoin` の境目と報酬も同じか見る。ファイルを変えるときは全部のリポジトリで同じバイト列に差し替え、固定値も直す
 - **vbc-explorer** → ノードの JSON-RPC（Gvbc / Ovbc）。内部取引の索引はノードのコールトレースを使う: Ovbc の `trace_transaction`（Parity 形式）か、Gvbc の `debug_traceTransaction` + `callTracer`（アーカイブノードと `debug` API が必要）。どちらのクライアントでも動く（本番の explorer は 2026-12 から Gvbc のアーカイブノードを読み、待機系は Ovbc を読む）
 - **vbc-stats** ← Gvbc は組み込みの ethstats レポーター（`--ethstats`）で直接報告し、Ovbc は **vbc-stats-api** を介して報告する
 - **vbc-pool** → ノードの JSON-RPC（Gvbc / Ovbc。本番は両方）から作業を取得し、ブロックの確定と支払いを行う。シェアの検証は `proxy/miner.go` の純 Go 実装で、vbc-hash には依存しない

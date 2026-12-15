@@ -1,0 +1,121 @@
+{
+  "description": "VirBiCoin (chain 329) block and uncle rewards around the Quiche fork, where the block reward goes from 8 to 7 VBC at block 4,200,000 (H). The amounts were computed from the written rule, not taken from a client: the miner of block n gets R(n) plus R(n)/32 for each uncle the block includes; the miner of an uncle at height u included in block n gets R(n) * (u + 8 - n) / 8, with R taken at the INCLUDING block's height and integer division in wei. Transaction fees are not part of these amounts. Every codebase that computes these rewards tests against this same file; a test also pins the file's sha256, so a copy cannot drift.",
+  "chainId": 329,
+  "forkBlock": 4200000,
+  "rewardBeforeWei": "8000000000000000000",
+  "rewardAfterWei": "7000000000000000000",
+  "cases": [
+    {
+      "name": "H-1, no uncle",
+      "block": 4199999,
+      "uncles": [],
+      "minerWei": "8000000000000000000",
+      "uncleWei": [],
+      "issuedWei": "8000000000000000000"
+    },
+    {
+      "name": "H-1, one uncle from H-2",
+      "block": 4199999,
+      "uncles": [4199998],
+      "minerWei": "8250000000000000000",
+      "uncleWei": ["7000000000000000000"],
+      "issuedWei": "15250000000000000000"
+    },
+    {
+      "name": "H-1, two uncles from H-2 and H-3",
+      "block": 4199999,
+      "uncles": [4199998, 4199997],
+      "minerWei": "8500000000000000000",
+      "uncleWei": ["7000000000000000000", "6000000000000000000"],
+      "issuedWei": "21500000000000000000"
+    },
+    {
+      "name": "H-1, one uncle six blocks back",
+      "block": 4199999,
+      "uncles": [4199993],
+      "minerWei": "8250000000000000000",
+      "uncleWei": ["2000000000000000000"],
+      "issuedWei": "10250000000000000000"
+    },
+    {
+      "name": "H, no uncle",
+      "block": 4200000,
+      "uncles": [],
+      "minerWei": "7000000000000000000",
+      "uncleWei": [],
+      "issuedWei": "7000000000000000000"
+    },
+    {
+      "name": "H, one uncle from H-1 (mined before the fork, paid at the new reward)",
+      "block": 4200000,
+      "uncles": [4199999],
+      "minerWei": "7218750000000000000",
+      "uncleWei": ["6125000000000000000"],
+      "issuedWei": "13343750000000000000"
+    },
+    {
+      "name": "H, two uncles from H-1 and H-2",
+      "block": 4200000,
+      "uncles": [4199999, 4199998],
+      "minerWei": "7437500000000000000",
+      "uncleWei": ["6125000000000000000", "5250000000000000000"],
+      "issuedWei": "18812500000000000000"
+    },
+    {
+      "name": "H, one uncle six blocks back",
+      "block": 4200000,
+      "uncles": [4199994],
+      "minerWei": "7218750000000000000",
+      "uncleWei": ["1750000000000000000"],
+      "issuedWei": "8968750000000000000"
+    },
+    {
+      "name": "H+1, no uncle",
+      "block": 4200001,
+      "uncles": [],
+      "minerWei": "7000000000000000000",
+      "uncleWei": [],
+      "issuedWei": "7000000000000000000"
+    },
+    {
+      "name": "H+1, one uncle from H",
+      "block": 4200001,
+      "uncles": [4200000],
+      "minerWei": "7218750000000000000",
+      "uncleWei": ["6125000000000000000"],
+      "issuedWei": "13343750000000000000"
+    },
+    {
+      "name": "H+1, two uncles from H and H-1 (one from each side of the fork)",
+      "block": 4200001,
+      "uncles": [4200000, 4199999],
+      "minerWei": "7437500000000000000",
+      "uncleWei": ["6125000000000000000", "5250000000000000000"],
+      "issuedWei": "18812500000000000000"
+    },
+    {
+      "name": "H+2, two uncles three and four blocks back",
+      "block": 4200002,
+      "uncles": [4199999, 4199998],
+      "minerWei": "7437500000000000000",
+      "uncleWei": ["4375000000000000000", "3500000000000000000"],
+      "issuedWei": "15312500000000000000"
+    },
+    {
+      "name": "H+3, one uncle five blocks back",
+      "block": 4200003,
+      "uncles": [4199998],
+      "minerWei": "7218750000000000000",
+      "uncleWei": ["2625000000000000000"],
+      "issuedWei": "9843750000000000000"
+    },
+    {
+      "name": "H+5, one uncle from H-1 (the last block that can include an uncle from before the fork)",
+      "block": 4200005,
+      "uncles": [4199999],
+      "minerWei": "7218750000000000000",
+      "uncleWei": ["1750000000000000000"],
+      "issuedWei": "8968750000000000000"
+    }
+  ]
+}
