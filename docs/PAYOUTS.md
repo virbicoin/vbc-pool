@@ -33,10 +33,14 @@ If any of checks fails, the round ends.
 
 If the node cannot tell the pool's balance (it is restarting or unreachable), the round ends there, as for the checks above: nothing is locked or deducted, and the next round (after `interval`) reads the balance again. If the balance is too low for the payment, payouts halt.
 
-* Ask the node for the gas and the gas price of the transfer (with `autoGas`), and for the next nonce of the pool account
-* Have the node sign the transfer (`eth_signTransaction`), and check what it signed: the pool account as sender, the miner as receiver, the amount, the nonce, no data
+* Ask the node for the gas and the gas price of the transfer (with `autoGas`; without it, the config gives them), and check that the pool's balance covers the gas on top of the payment
 
-Nothing is written up to here. An account the node gives no gas for is skipped. If the node does not sign, or signs anything else than the transfer it was asked for, the round ends.
+An account the node gives no gas for is skipped. If the balance covers the payment and not the gas, the round ends there, and the next round looks again. That can happen with nothing wrong: the pool account pays the gas, and the miners' balances do not count it. Top the account up soon: once the miner has earned more than the account holds, the balance is too low for the payment itself, and payouts halt until the module is restarted.
+
+* Ask the node for the next nonce of the pool account
+* Have the node sign the transfer (`eth_signTransaction`), and check what it signed: the pool account as sender, the miner as receiver, the amount, the gas and its price, the nonce, no data
+
+Nothing is written up to here. If the node does not sign, or signs anything else than the transfer it was asked for, the round ends.
 
 * In one step: lock payments, deduct balance of a miner, log pending payment and keep the signed transaction (`payments:sending`)
 
@@ -48,11 +52,25 @@ From here on the debit belongs to this one transaction: its hash, its nonce and 
 
 And so on. Repeat for every account.
 
-A payment is written as paid when its transaction is mined, not when it is sent. Until then the amount is the miner's `pending`, and the account page shows it as "Payout in progress".
+A payment is written as paid when its transaction is mined and has not failed, not when it is sent. Until then the amount is the miner's `pending`, and the account page shows it as "Payout in progress". It is written at the first block that has the transaction, and not looked at again. When the chain is rewritten after that, the nodes mine the same transaction again; only a contract can refuse then what it took before.
 
-A transaction that is mined but failed (the payee is a contract that refuses coins) is written as paid like any other, as it always was. The log says `Payout tx failed for ...`.
+After a round that sent at least one new payment and wrote it as paid, the module performs `BGSAVE` (background saving) on Redis if you have enabled the `bgsave` option.
 
-After payout session, payment module will perform `BGSAVE` (background saving) on Redis if you have enabled `bgsave` option.
+### A Transaction That Failed
+
+A transaction that is mined but failed moves no coins: the payee is a contract that refuses them, or that needs more gas than the transaction carried. It is not written as paid. The payout stays under way and the round ends. The first round that finds the transaction 30 blocks deep in the chain of a node with enough peers credits the amount back to the miner's balance and goes on with the other accounts. Until the transaction is that deep, the chain can still be rewritten, and the same transaction be mined again and pay.
+
+Every try costs the pool the gas, so the account is skipped after that until the module is restarted. The log says:
+
+```
+Payout tx failed for 0xb85150eb365e7df0941f0cf08235f987ba91506a: 0xe670...7331. Address contract throws on incoming tx or needs more gas
+Credited 166798415 Shannon back to 0xb85150eb365e7df0941f0cf08235f987ba91506a. It is not paid again until payouts are restarted
+Skipping payout of 166798415 Shannon to 0xb85150eb365e7df0941f0cf08235f987ba91506a: its payout tx 0xe670...7331 failed. Its balance is left untouched in the backend. Restart payouts to try it again
+```
+
+With `autoGas` most of these contracts are found out before anything is sent: the node gives no gas for the transfer, and the account is skipped. A contract that needs more than the `gas` of the config gets its coins with `autoGas`, or with a higher `gas`.
+
+Versions before this one wrote a failed transaction as paid. To find such payments, look up the status of the transactions in `payments:all`.
 
 ## The Payout Under Way
 
@@ -61,21 +79,24 @@ At most one payout is between its debit and its payment record. It is in one of 
 | State | In Redis |
 |---|---|
 | Debited, transaction not sent | `payments:sending` without the field `sent`, the row `LOGIN:AMOUNT` in `payments:pending`, and `payments:lock` |
-| Sent, not mined | the same, and `payments:sending` has the field `sent` |
-| Mined | the row `TX:LOGIN:AMOUNT` in `payments:all` and `TX:AMOUNT` in `payments:LOGIN`. The three keys above are gone |
+| Sent, not mined, or mined and failed | the same, and `payments:sending` has the field `sent` |
+| Paid: mined, and not failed | the row `TX:LOGIN:AMOUNT` in `payments:all` and `TX:AMOUNT` in `payments:LOGIN`. The three keys above are gone |
+
+After a payout that was credited back, the three keys are gone as well, and there is no row.
 
 `HGETALL "vbc:payments:sending"` shows it: `login`, `amount` (Shannon), `nonce`, `tx` (the TX hash), `raw` (the signed transaction), `debited` and `sent` (unix times).
 
 Every round, and so every start of the module, asks the node about that transaction first (`eth_getTransactionReceipt`, then `eth_getTransactionByHash`):
 
-* **It is mined**: the payment is written, and the round goes on with the accounts that are left.
+* **It is mined and has not failed**: the payment is written, and the round goes on with the accounts that are left.
+* **It is mined and failed**: when it is 30 blocks deep, the amount is credited back, and the round goes on. Before that, the round ends. See [A Transaction That Failed](#a-transaction-that-failed).
 * **The node holds it, unmined**: the round waits for it until `receiptTimeout` after it was sent, then ends. See [Transaction Didn't Confirm](#transaction-didnt-confirm).
 * **The node does not have it** (the module stopped before it was sent, the node refused it, or the node dropped it): the same signed transaction is handed to the node again. Handed over twice, it is still one transfer. If the node refuses it, the round ends: see [Transaction Cannot Be Sent](#transaction-cannot-be-sent).
 * **The node cannot be asked** (it is restarting or unreachable): the round ends, and the next round asks again.
 
-No account is paid while a payout is under way. The module credits nothing back by itself, and it never signs a second transaction for a payout under way. So it can stop or be restarted at any point: nobody is paid twice, and no payment is lost.
+No account is paid while a payout is under way. The module credits a payout back by itself only when its transaction failed, and it never signs a second transaction for a payout under way. So it can stop or be restarted at any point: nobody is paid twice, and no payment is lost.
 
-An error of Redis or of the node during a payment ends the round, and the next round (after `interval`) goes on from what is in Redis. Payouts halt only when the pool account holds too little for a payment.
+An error of Redis or of the node during a payment ends the round, and the next round (after `interval`) goes on from what is in Redis. Payouts halt only when the pool account holds less than the amount of a payment.
 
 ## Transaction Didn't Confirm
 
@@ -149,15 +170,16 @@ What the maintenance run does depends on what is in Redis.
 
 With a payout under way (`payments:sending` exists), the run settles it by its transaction in the chain, as the payout node tells it:
 
-* **Mined**: the payment is written as paid, and payouts are unlocked.
+* **Mined and not failed**: the payment is written as paid, and payouts are unlocked.
 
 ```
 The payout of 166798415 Shannon to 0xb85150eb365e7df0941f0cf08235f987ba91506a, tx 0xe670...7331 with nonce 55 is mined: written as paid. Payouts unlocked
 ```
 
+* **Mined and failed**: the amount is credited back to the miner and payouts are unlocked, when the transaction is 30 blocks deep. Before that nothing changes. A normal run does the same, and then skips the account. After a maintenance run, the next normal run tries it once more.
 * **The node holds it, unmined**: nothing changes (`... waits in the node to be mined: nothing to resolve. A normal run waits for it`).
 * **Not mined, the node does not have it, and no other transaction of the pool account is in the chain with its nonce, 30 blocks deep**: nothing changes, because the transaction can still be mined (`... the tx can still be mined, so nothing is credited back. A normal run sends it again`).
-* **Another transaction of the pool account is in the chain with its nonce, 30 blocks deep or more**: the payout's transaction can never be mined. The amount is credited back to the miner, and payouts are unlocked.
+* **Another transaction of the pool account is in the chain with its nonce, 30 blocks deep or more**: the payout's transaction can never be mined. The amount is credited back to the miner, and payouts are unlocked. The node has to know every transaction since the payout for that: with one that was set up or repaired in the meantime, look the payout's transaction up in a block explorer first.
 
 ```
 Another transaction of the pool account has the nonce, so the payout of 166798415 Shannon to 0xb85150eb365e7df0941f0cf08235f987ba91506a, tx 0xe670...7331 with nonce 55 can no longer be mined. Credited 166798415 Shannon back to 0xb85150eb365e7df0941f0cf08235f987ba91506a. Payouts unlocked

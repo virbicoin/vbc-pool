@@ -503,8 +503,8 @@ func (p *Payout) pendingRow() string {
 // A payout is written in steps, each of them one script that Redis runs whole or not at all:
 //
 //	BeginPayout   balance -> pending, with the signed transaction, before anything is sent
-//	FinishPayout  pending -> paid, when the transaction is mined
-//	CancelPayout  pending -> balance, when the transaction can never be mined
+//	FinishPayout  pending -> paid, when the transaction is mined and has not failed
+//	CancelPayout  pending -> balance, when the transaction failed or can never be mined
 //
 // In between, the record under payments:sending says what was signed for whom, so a payer that
 // starts in the middle goes on with that same transaction: sent twice, it is still one transfer.
@@ -649,7 +649,7 @@ func (r *RedisClient) FinishPayout(p *Payout) (bool, error) {
 }
 
 // CancelPayout gives the payout's amount back to the miner's balance and unlocks payouts, for a
-// transaction that can never be mined. It tells whether it did, as FinishPayout does.
+// transaction that failed or can never be mined. It tells whether it did, as FinishPayout does.
 func (r *RedisClient) CancelPayout(p *Payout) (bool, error) {
 	done, err := cancelPayoutScript.Run(ctx, r.client, r.payoutKeys(p)[:5], p.Login, p.Amount, p.TxHash).Int()
 	return done == 1, err

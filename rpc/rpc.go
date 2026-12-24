@@ -46,25 +46,24 @@ type GetBlockReplyPart struct {
 	Difficulty string `json:"difficulty"`
 }
 
-const receiptStatusSuccessful = "0x1"
+const receiptStatusFailed = "0x0"
 
 type TxReceipt struct {
-	TxHash    string `json:"transactionHash"`
-	GasUsed   string `json:"gasUsed"`
-	BlockHash string `json:"blockHash"`
-	Status    string `json:"status"`
+	TxHash      string `json:"transactionHash"`
+	GasUsed     string `json:"gasUsed"`
+	BlockHash   string `json:"blockHash"`
+	BlockNumber string `json:"blockNumber"`
+	Status      string `json:"status"`
 }
 
 func (r *TxReceipt) Confirmed() bool {
 	return len(r.BlockHash) > 0
 }
 
-// Use with previous method
-func (r *TxReceipt) Successful() bool {
-	if len(r.Status) > 0 {
-		return r.Status == receiptStatusSuccessful
-	}
-	return true
+// Failed tells whether the mined transaction failed, which moves no coins. Only a receipt that says so
+// counts: one without a status, from before the chain had it, is not one of a failed transaction.
+func (r *TxReceipt) Failed() bool {
+	return r.Status == receiptStatusFailed
 }
 
 type Tx struct {

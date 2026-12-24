@@ -1,13 +1,16 @@
 package payouts
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,9 +78,13 @@ type fakeNode struct {
 	hideTxs       int                      // the next eth_getTransactionByHash answers do not show a tx it holds
 	mine          bool                     // a tx it holds gets a receipt
 	mineAfter     int                      // lookups answered "not mined yet" before the receipt appears
-	status        string                   // status of the receipts, 0x1 if empty
+	failFor       string                   // the transactions to this address fail when they are mined
+	minedAgo      uint64                   // a receipt is first shown when its block is this deep
+	receiptOf     string                   // the receipts say that they are of this tx
 	lookupError   string                   // eth_getTransactionReceipt and eth_getTransactionByHash fail with this message
 	head          uint64                   // eth_blockNumber
+	headError     string                   // eth_blockNumber fails with this message
+	onHead        func()                   // called once, before the next eth_blockNumber is answered
 	// transactions of the pool account that are not payouts: they are in the chain from block
 	// otherTxsAt on, and have the nonces from firstNonce on
 	otherTxs   uint64
@@ -86,6 +93,7 @@ type fakeNode struct {
 	signed  int                 // transfers signed
 	sent    []map[string]string // the transactions taken, in order; one that is taken again is listed again
 	pool    map[string]bool     // the hashes of the transactions it holds or has mined
+	minedIn map[string]uint64   // the blocks they are mined in
 	calls   map[string]int
 	lookups map[string]int
 }
@@ -99,6 +107,7 @@ func newFakeNode() *fakeNode {
 		mine:     true,
 		head:     1000,
 		pool:     map[string]bool{},
+		minedIn:  map[string]uint64{},
 		calls:    map[string]int{},
 		lookups:  map[string]int{},
 	}
@@ -140,6 +149,14 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply["result"] = "0x" + n.balance.Text(16)
 	case "eth_blockNumber":
+		if n.headError != "" {
+			fail(n.headError)
+			break
+		}
+		if n.onHead != nil {
+			n.onHead()
+			n.onHead = nil
+		}
 		reply["result"] = hexutil.EncodeUint64(n.head)
 	case "eth_gasPrice":
 		reply["result"] = hexutil.EncodeBig(n.gasPrice)
@@ -270,13 +287,23 @@ func (n *fakeNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		n.lookups[strings1[0]]++
 		if n.mine && n.lookups[strings1[0]] > n.mineAfter {
-			status := n.status
-			if status == "" {
-				status = "0x1"
+			if _, ok := n.minedIn[strings1[0]]; !ok {
+				n.minedIn[strings1[0]] = n.head - n.minedAgo
+			}
+			receiptOf := strings1[0]
+			if n.receiptOf != "" {
+				receiptOf = n.receiptOf
+			}
+			status := "0x1"
+			for _, tx := range n.sent {
+				if tx["hash"] == strings1[0] && tx["to"] == n.failFor {
+					status = "0x0"
+				}
 			}
 			reply["result"] = map[string]string{
-				"transactionHash": strings1[0],
+				"transactionHash": receiptOf,
 				"blockHash":       "0x" + strings.Repeat("cd", 32),
+				"blockNumber":     hexutil.EncodeUint64(n.minedIn[strings1[0]]),
 				"gasUsed":         "0x5208",
 				"status":          status,
 			}
@@ -773,24 +800,209 @@ func TestProcessSendsATxAgainThatTheNodeDropped(t *testing.T) {
 	expectNothingToResolve(t, backend)
 }
 
-func TestProcessGoesOnAfterAMinedTxThatFailed(t *testing.T) {
+func TestProcessCreditsBackATxThatFailed(t *testing.T) {
 	backend := testBackend(t)
 	node := newFakeNode()
-	node.status = "0x0" // the payee is a contract that throws
+	node.failFor = minerA // a contract that throws
 	u := testProcessor(t, node, backend)
 
+	// mined and failed: not paid, and not yet deep enough in the chain to be credited back
 	credit(t, backend, minerA, oneCoin)
-	credit(t, backend, minerB, oneCoin)
 	runRound(t, u)
+	p := expectUnderWay(t, backend, minerA)
 
-	if to := node.paidTo(); len(to) != 2 {
-		t.Fatalf("transactions sent to %v, want both payees", to)
+	// one block short of cancelDepth, with a head that cannot be read, with a node that has no peers,
+	// and with the receipt of another tx, nothing changes
+	credit(t, backend, minerB, oneCoin)
+	node.set(func(n *fakeNode) { n.head += cancelDepth - 1 })
+	runRound(t, u)
+	expectUnderWay(t, backend, minerA)
+	node.set(func(n *fakeNode) { n.head, n.headError = n.head+1, "connection reset by peer" })
+	runRound(t, u)
+	expectUnderWay(t, backend, minerA)
+	node.set(func(n *fakeNode) { n.headError, n.peers = "", 0 })
+	runRound(t, u)
+	expectUnderWay(t, backend, minerA)
+	node.set(func(n *fakeNode) { n.peers, n.receiptOf = 5, "0x"+strings.Repeat("ab", 32) })
+	runRound(t, u)
+	expectUnderWay(t, backend, minerA)
+	expectAccount(t, backend, minerB, "1000000000", "", "")
+
+	// deep enough: the coins that never moved are the miner's again, and the others are paid
+	node.set(func(n *fakeNode) { n.receiptOf = "" })
+	runRound(t, u)
+	expectAccount(t, backend, minerA, "1000000000", "0", "")
+	expectPaidOnce(t, node, backend, minerB)
+	expectNothingToResolve(t, backend)
+	if all := members(backend, "payments:all"); len(all) != 1 || strings.Contains(all[0], p.TxHash) {
+		t.Errorf("payments %v, want the one to %s", all, minerB)
 	}
+	if paid := backend.Client().HGet(context.Background(), testPrefix+":finances", "paid").Val(); paid != "1000000000" {
+		t.Errorf("the pool has paid %q, want the one coin to %s", paid, minerB)
+	}
+
+	// every try costs the pool the gas: this run of the module does not try again, the next one does
+	runRound(t, u)
+	if to := node.paidTo(); len(to) != 2 {
+		t.Fatalf("transactions sent to %v, want one to each payee", to)
+	}
+	expectAccount(t, backend, minerA, "1000000000", "0", "")
+	node.set(func(n *fakeNode) { n.failFor = "" }) // the contract takes coins now
+	runRound(t, testProcessor(t, node, backend))
 	expectAccount(t, backend, minerA, "0", "0", "1000000000")
-	expectAccount(t, backend, minerB, "0", "0", "1000000000")
 	expectNothingToResolve(t, backend)
 	if u.halt {
 		t.Errorf("payouts halted: %v", u.lastFail)
+	}
+}
+
+// A payer that is started after the one whose tx failed credits it back, and does not try that payee
+// again either.
+func TestAFailedTxIsCreditedBackByTheNextPayer(t *testing.T) {
+	backend := testBackend(t)
+	node := newFakeNode()
+	node.failFor = minerA
+	credit(t, backend, minerA, oneCoin)
+	runRound(t, testProcessor(t, node, backend))
+	expectUnderWay(t, backend, minerA)
+
+	node.set(func(n *fakeNode) { n.head += cancelDepth })
+	next := testProcessor(t, node, backend)
+	if !next.mayStart() {
+		t.Fatal("payouts do not start with a failed tx under way")
+	}
+	runRound(t, next)
+	expectAccount(t, backend, minerA, "1000000000", "0", "")
+	expectNothingToResolve(t, backend)
+	if to := node.paidTo(); len(to) != 1 {
+		t.Errorf("transactions sent to %v, want the one that failed", to)
+	}
+}
+
+// A failed tx that is deep in the chain when the payer first sees its receipt (the node could not be
+// asked for a while) is credited back in the round that sent it. The round goes on with the others,
+// and does not count it as paid.
+func TestAFailedTxSeenLateIsCreditedBackInTheSameRound(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	backend := testBackend(t)
+	node := newFakeNode()
+	node.failFor, node.minedAgo = minerA, cancelDepth
+	credit(t, backend, minerA, oneCoin)
+	credit(t, backend, minerB, oneCoin)
+	runRound(t, testProcessor(t, node, backend))
+
+	expectAccount(t, backend, minerA, "1000000000", "0", "")
+	expectPaidOnce(t, node, backend, minerB)
+	expectNothingToResolve(t, backend)
+	if want := "Paid total 1000000000 Shannon to 1 of 2 payees"; !strings.Contains(logged.String(), want) {
+		t.Errorf("the log does not say %q:\n%s", want, logged.String())
+	}
+}
+
+// The credit of a failed tx is made once, also when it does not get to Redis or its answer is lost.
+func TestAFailedTxIsCreditedBackOnceWhileRedisFails(t *testing.T) {
+	for name, faults := range map[string]*redistest.Faults{
+		"it does not get there": {Refuse: map[string]int{redistest.Script: 1}},
+		"its answer is lost":    {Lose: map[string]int{redistest.Script: 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			backend := testBackend(t)
+			node := newFakeNode()
+			node.failFor = minerA
+			credit(t, backend, minerA, oneCoin)
+			runRound(t, testProcessor(t, node, backend))
+			expectUnderWay(t, backend, minerA)
+			node.set(func(n *fakeNode) { n.head += cancelDepth })
+
+			u := testProcessor(t, node, failingBackend(t, faults))
+			runRound(t, u)
+			runRound(t, u)
+			if got := faults.Sent(redistest.Script); got < 1 || faults.Refuse[redistest.Script]+faults.Lose[redistest.Script] != 0 {
+				t.Fatalf("%d scripts sent and the fault was not used", got)
+			}
+			expectAccount(t, backend, minerA, "1000000000", "0", "")
+			expectNothingToResolve(t, backend)
+			if to := node.paidTo(); len(to) != 1 {
+				t.Errorf("transactions sent to %v, want the one that failed", to)
+			}
+		})
+	}
+}
+
+// While a failed tx is not deep in the chain, the chain can be rewritten and the same tx be mined
+// again and pay. It is written as paid then, once, and nothing is credited back.
+func TestAFailedTxThatPaysAfterAReorgIsWrittenAsPaid(t *testing.T) {
+	backend := testBackend(t)
+	node := newFakeNode()
+	node.failFor = minerA
+	u := testProcessor(t, node, backend)
+	credit(t, backend, minerA, oneCoin)
+	runRound(t, u)
+	expectUnderWay(t, backend, minerA)
+
+	node.set(func(n *fakeNode) { n.failFor, n.head = "", n.head+cancelDepth })
+	runRound(t, u)
+	expectPaidOnce(t, node, backend, minerA)
+	expectNothingToResolve(t, backend)
+}
+
+// The chain is rewritten right after the payer has seen the failed tx, and before it reads how deep it
+// is: the same tx is mined again and pays. What the payer saw before does not count.
+func TestAFailedTxThatPaysWhileItIsLookedUpIsNotCreditedBack(t *testing.T) {
+	backend := testBackend(t)
+	node := newFakeNode()
+	node.failFor = minerA
+	u := testProcessor(t, node, backend)
+	credit(t, backend, minerA, oneCoin)
+	runRound(t, u)
+	expectUnderWay(t, backend, minerA)
+
+	node.set(func(n *fakeNode) { n.onHead = func() { n.failFor, n.head = "", n.head+2*cancelDepth } })
+	runRound(t, u)
+	expectUnderWay(t, backend, minerA)
+	runRound(t, u)
+	expectPaidOnce(t, node, backend, minerA)
+	expectNothingToResolve(t, backend)
+}
+
+// The pool account pays the gas on top of the amount. While it does not hold both, nothing is signed,
+// locked or debited, and the round after it was funded pays, without a restart.
+func TestProcessCountsTheGasInWhatThePoolAccountHasToHold(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		autoGas bool
+		fee     int64 // in Wei
+	}{
+		{"the gas of the config", false, 21000 * 50000000000},
+		{"the gas of the node", true, 21000 * 1000000000},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			backend := testBackend(t)
+			node := newFakeNode()
+			enough := new(big.Int).Add(util.Ether, big.NewInt(c.fee))
+			node.balance = new(big.Int).Sub(enough, big.NewInt(1))
+			u := testProcessor(t, node, backend)
+			u.config.AutoGas = c.autoGas
+
+			credit(t, backend, minerA, oneCoin)
+			runRound(t, u)
+			if node.signed != 0 {
+				t.Errorf("%d transfers signed that the pool account cannot pay for", node.signed)
+			}
+			expectAccount(t, backend, minerA, "1000000000", "", "")
+			expectNothingToResolve(t, backend)
+			if u.halt {
+				t.Fatalf("payouts halted: %v", u.lastFail)
+			}
+
+			node.set(func(n *fakeNode) { n.balance = enough })
+			runRound(t, u)
+			expectPaidOnce(t, node, backend, minerA)
+			expectNothingToResolve(t, backend)
+		})
 	}
 }
 
@@ -798,6 +1010,34 @@ func TestProcessGoesOnAfterAMinedTxThatFailed(t *testing.T) {
 // the node that same transaction again: nothing more is signed or debited, payouts do not halt, and
 // there is nothing to resolve by hand. It used to halt payouts in a locked state, with nothing kept
 // of the transaction.
+// An account that is short of the gas until the payee has earned more than it holds is one that cannot
+// cover the amount: payouts halt, with nothing written. Topped up and started again, they pay it once.
+func TestPayoutsHaltWhenAnAccountShortOfTheGasOwesMoreThanItHolds(t *testing.T) {
+	backend := testBackend(t)
+	node := newFakeNode()
+	node.balance = new(big.Int).Mul(big.NewInt(oneCoin-1), util.Shannon)
+	u := testProcessor(t, node, backend)
+	credit(t, backend, minerA, oneCoin-1)
+	runRound(t, u)
+	if u.halt {
+		t.Fatalf("payouts halted while the account covers the amount: %v", u.lastFail)
+	}
+
+	credit(t, backend, minerA, oneCoin)
+	runRound(t, u)
+	node.set(func(n *fakeNode) { n.balance = new(big.Int).Mul(big.NewInt(2*oneCoin), util.Shannon) })
+	runRound(t, u)
+	if !u.halt || node.signed != 0 {
+		t.Errorf("halted %v with %d transfers signed, want a halt that lasts, with none", u.halt, node.signed)
+	}
+	expectAccount(t, backend, minerA, "1000000000", "", "")
+	expectNothingToResolve(t, backend)
+
+	runRound(t, testProcessor(t, node, backend))
+	expectPaidOnce(t, node, backend, minerA)
+	expectNothingToResolve(t, backend)
+}
+
 // The node can hold a tx that its lookup does not show yet: one that a second payer handed to it a
 // moment ago, or one it took behind an answer that was lost. Handed that tx again, the node turns it
 // down as one it has, in the words of Gvbc and of Ovbc. That is the payout's transaction in the
@@ -924,6 +1164,8 @@ func TestProcessDebitsNothingForATransferTheNodeSignedDifferently(t *testing.T) 
 		"to another address": func(n *fakeNode) { n.signOther = func(tx *types.LegacyTx) { tx.To = &other } },
 		"another amount":     func(n *fakeNode) { n.signOther = func(tx *types.LegacyTx) { tx.Value = big.NewInt(1) } },
 		"another nonce":      func(n *fakeNode) { n.signOther = func(tx *types.LegacyTx) { tx.Nonce++ } },
+		"more gas":           func(n *fakeNode) { n.signOther = func(tx *types.LegacyTx) { tx.Gas++ } },
+		"a higher gas price": func(n *fakeNode) { n.signOther = func(tx *types.LegacyTx) { tx.GasPrice = big.NewInt(1000000001) } },
 		"with data":          func(n *fakeNode) { n.signOther = func(tx *types.LegacyTx) { tx.Data = []byte{1} } },
 		"a contract's birth": func(n *fakeNode) { n.signOther = func(tx *types.LegacyTx) { tx.To = nil } },
 		"by another account": func(n *fakeNode) { n.signWith = otherKey },
@@ -1177,6 +1419,12 @@ func TestResolveSettlesAPayoutByItsTransaction(t *testing.T) {
 		{"another tx has the nonce, 30 blocks deep", func(n *fakeNode) {
 			n.pool, n.otherTxs, n.otherTxsAt = map[string]bool{}, 1, n.head-30
 		}, "back"},
+		{"the tx is mined and failed, 29 blocks deep", func(n *fakeNode) {
+			n.mine, n.failFor, n.minedIn[n.sent[0]["hash"]] = true, minerA, n.head-29
+		}, "pending"},
+		{"the tx is mined and failed, 30 blocks deep", func(n *fakeNode) {
+			n.mine, n.failFor, n.minedIn[n.sent[0]["hash"]] = true, minerA, n.head-30
+		}, "back"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1205,7 +1453,7 @@ func TestResolveSettlesAPayoutByItsTransaction(t *testing.T) {
 					t.Errorf("payments %v, want none", all)
 				}
 				// a normal run pays it then, with the next nonce
-				node.set(func(n *fakeNode) { n.mine = true })
+				node.set(func(n *fakeNode) { n.mine, n.failFor = true, "" })
 				next := testProcessor(t, node, backend)
 				if !next.mayStart() {
 					t.Fatal("payouts do not start after the resolve")
@@ -1284,6 +1532,9 @@ func TestPayoutsStartOnlyFromAStateTheyKnow(t *testing.T) {
 func TestCheckSignedTransfer(t *testing.T) {
 	to := common.HexToAddress(minerA)
 	transfer := &types.LegacyTx{Nonce: 7, GasPrice: big.NewInt(1), Gas: 21000, To: &to, Value: big.NewInt(5)}
+	check := func(raw, from string) (string, error) {
+		return checkSignedTransfer(raw, from, minerA, transfer.Value, big.NewInt(21000), transfer.GasPrice, transfer.Nonce)
+	}
 	for name, signer := range map[string]types.Signer{
 		"for chain 329":  types.NewEIP155Signer(big.NewInt(329)),
 		"for any chain":  types.HomesteadSigner{}, // as a node signs before EIP-155
@@ -1291,20 +1542,20 @@ func TestCheckSignedTransfer(t *testing.T) {
 	} {
 		tx := types.MustSignNewTx(poolKey, signer, transfer)
 		raw, _ := tx.MarshalBinary()
-		hash, err := checkSignedTransfer(hexutil.Encode(raw), poolAddress, minerA, big.NewInt(5), 7)
+		hash, err := check(hexutil.Encode(raw), poolAddress)
 		if err != nil || hash != tx.Hash().Hex() {
 			t.Errorf("signed %s: hash %s, %v; want %s", name, hash, err, tx.Hash().Hex())
 		}
 		// the addresses are compared whatever their case
-		if _, err := checkSignedTransfer(hexutil.Encode(raw), "0x"+strings.ToUpper(poolAddress[2:]), minerA, big.NewInt(5), 7); err != nil {
+		if _, err := check(hexutil.Encode(raw), "0x"+strings.ToUpper(poolAddress[2:])); err != nil {
 			t.Errorf("signed %s: refused for the account in upper case: %v", name, err)
 		}
-		if _, err := checkSignedTransfer(hexutil.Encode(raw), poolAddress[2:], minerA, big.NewInt(5), 7); err == nil {
+		if _, err := check(hexutil.Encode(raw), poolAddress[2:]); err == nil {
 			t.Errorf("signed %s: accepted for an account without 0x", name)
 		}
 	}
 	for _, raw := range []string{"", "0x", "0x1234", "f86b"} {
-		if hash, err := checkSignedTransfer(raw, poolAddress, minerA, big.NewInt(5), 7); err == nil {
+		if hash, err := check(raw, poolAddress); err == nil {
 			t.Errorf("%q read as the transfer %s", raw, hash)
 		}
 	}
