@@ -53,13 +53,13 @@ function StatCard({ title, value, subtext, className, icon, iconBgColor }: StatC
   return (
     <div className={`col-span-1 ${className || ""}`}>
       <div className="bg-gray-800 rounded-lg border border-gray-700 p-5 h-full">
-        <div className="flex items-start gap-4">
+        <div className="flex items-start gap-4 md:flex-col md:gap-3 xl:flex-row xl:gap-4">
           {icon && (
             <div className={`p-2.5 rounded-lg ${iconBgColor || "bg-blue-600/20"}`}>{icon}</div>
           )}
-          <div className="flex-1 min-w-0">
+          <div className="flex-1 min-w-0 max-w-full">
             <h3 className="text-sm font-medium text-gray-400 mb-1">{title}</h3>
-            <p className="text-xl font-bold text-gray-100 truncate">{value}</p>
+            <p className="text-xl font-bold text-gray-100 break-words">{value}</p>
             {subtext && <p className="text-xs text-gray-500 mt-1">{subtext}</p>}
           </div>
         </div>

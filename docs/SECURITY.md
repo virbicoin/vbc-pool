@@ -159,7 +159,7 @@ The faucet module has multiple layers of security to prevent abuse and protect t
     "gas": "0x5208",
     "gasPrice": "0x3B9ACA00",
     "autoGas": true,
-    "allowedOrigins": ["https://pool.digitalregion.jp"],
+    "allowedOrigins": ["https://pool.virbicoin.com"],
     "trustProxy": true
   }
 }
@@ -547,8 +547,7 @@ CORS is now restricted to specific origins:
 ```typescript
 // Allowed origins (configure for your deployment)
 const ALLOWED_ORIGINS = new Set([
-  "https://pool.digitalregion.jp",
-  "https://*.digitalregion.jp",
+  "https://pool.virbicoin.com",
   // Development origins only in dev mode
 ]);
 
@@ -703,8 +702,7 @@ func (s *PolicyServer) doBan(ip string) {
 ```typescript
 // Fixed implementation
 const ALLOWED_ORIGINS = new Set([
-  "https://pool.digitalregion.jp",
-  "https://www.pool.digitalregion.jp",
+  "https://pool.virbicoin.com",
 ]);
 
 function getAllowedOrigin(requestOrigin: string | null): string {

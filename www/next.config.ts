@@ -37,18 +37,10 @@ function getPriceApiDomains(): string[] {
 const ALLOWED_DOMAINS = {
   scripts: ["'self'"],
   styles: ["'self'", "'unsafe-inline'"], // Tailwind requires unsafe-inline
-  images: [
-    "'self'",
-    "data:",
-    "https://flagcdn.com",
-    "https://*.virbicoin.com",
-    "https://*.digitalregion.jp",
-  ],
+  images: ["'self'", "data:", "https://flagcdn.com", "https://*.virbicoin.com"],
   fonts: ["'self'"],
   connect: [
     "'self'",
-    "https://api.digitalregion.jp",
-    "https://*.digitalregion.jp",
     "https://api.virbicoin.com",
     "https://*.virbicoin.com",
     // External price APIs (dynamically loaded from config.json)
@@ -97,11 +89,6 @@ const nextConfig: NextConfig = {
         protocol: "https",
         hostname: "flagcdn.com",
         pathname: "/w80/**",
-      },
-      {
-        protocol: "https",
-        hostname: "*.digitalregion.jp",
-        pathname: "/**",
       },
       {
         protocol: "https",

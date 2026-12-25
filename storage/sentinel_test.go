@@ -206,9 +206,14 @@ func TestSentinelFollowsFailover(t *testing.T) {
 
 	sentinel := redis.NewSentinelClient(&redis.Options{Addr: testAddr(sentinelPorts[0]), Password: testSentinelPass})
 	defer sentinel.Close()
-	if err := sentinel.Failover(ctx, testMasterName).Err(); err != nil {
-		t.Fatal(err)
-	}
+	// It refuses with NOGOODSLAVE until it has asked the replica how it is.
+	waitUntil(t, "a Sentinel that agrees to switch", func() bool {
+		err := sentinel.Failover(ctx, testMasterName).Err()
+		if err != nil && !strings.HasPrefix(err.Error(), "NOGOODSLAVE") {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
 	waitUntil(t, "the replica to become master", func() bool { return role(replicaPort, testRedisPass) == "master" })
 	// A command may meet a connection that the switch closed (nothing is
 	// sent twice); the pool then opens one to the new master.
